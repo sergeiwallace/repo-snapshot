@@ -1,0 +1,28 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Verify the tag matches the package version
+        run: |
+          version="$(python3 -c "import re,pathlib; print(re.search(r'__version__ = \"(.+?)\"', pathlib.Path('src/repo_snapshot/__init__.py').read_text()).group(1))")"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+      - name: Test
+        run: |
+          uv sync --all-extras
+          uv run ruff check .
+          uv run pytest -q
+      - name: Build
+        run: uv build
+      - name: Publish (PyPI Trusted Publishing)
+        run: uv publish --trusted-publishing always

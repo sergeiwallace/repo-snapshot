@@ -1,0 +1,252 @@
+"""``rclone`` wrapper and the atomic upload -> promote -> archive -> prune sequence.
+
+Credentials live in rclone's own configuration. This module never reads that file and
+never passes secrets on a command line; every remote path is built from configured names.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from ._foundation import CmdResult, Redactor, RunFatal, get_logger, run_cmd_sync, trace
+from .config import SnapshotConfig
+from .manifest import render_latest_pointer, sha256_text
+from .retention import GIB, RetentionResult, apply_retention, snapshot_regex
+
+log = get_logger("remote")
+_AUTH = re.compile(
+    r"invalid_grant|token.{0,40}(expired|revoked)|oauth2|couldn't login|refresh token|"
+    r"unauthori[sz]ed|\b401\b|invalid_client",
+    re.IGNORECASE,
+)
+STALE_STAGING_AGE = timedelta(hours=24)
+
+
+class RemoteError(RunFatal):
+    """An rclone failure; ``auth`` is set when it looks like an expired or revoked login."""
+
+    def __init__(self, message: str, *, auth: bool = False, code: int = 1):
+        super().__init__(message)
+        self.auth = auth
+        self.code = code
+
+
+class Rclone:
+    def __init__(self, cfg: SnapshotConfig, binary: str = "rclone"):
+        self.cfg = cfg
+        self.binary = binary
+        self._redact = Redactor()
+
+    def path(self, sub: str = "") -> str:
+        base = f"{self.cfg.remote.remote_name}:{self.cfg.remote.root_path}"
+        return f"{base}/{sub}".rstrip("/") if sub else base
+
+    def _tuning(self) -> list[str]:
+        r = self.cfg.remote
+        args = [
+            "--transfers",
+            str(r.transfers),
+            "--checkers",
+            str(r.checkers),
+            "--tpslimit",
+            f"{r.tpslimit:g}",
+            "--retries",
+            str(r.retries),
+            "--low-level-retries",
+            str(r.low_level_retries),
+        ]
+        if r.bwlimit:
+            args += ["--bwlimit", r.bwlimit]
+        return args
+
+    def run(self, *args: str, timeout: float = 300, input_bytes: bytes | None = None) -> CmdResult:
+        trace(log, "rclone", cmd=args[0], argc=len(args))
+        res = run_cmd_sync([self.binary, *args], timeout=timeout, input_bytes=input_bytes)
+        if res.ok:
+            return res
+        err = self._redact(res.err)[:400]
+        if res.returncode == 127:
+            raise RemoteError(f"rclone is not installed or not executable: {err}", code=127)
+        auth = bool(_AUTH.search(res.err))
+        hint = (
+            f" (authentication problem: re-authorize with `rclone config reconnect "
+            f"{self.cfg.remote.remote_name}:`)"
+            if auth
+            else ""
+        )
+        raise RemoteError(
+            f"rclone {args[0]} failed (exit {res.returncode}): {err}{hint}",
+            auth=auth,
+            code=res.returncode,
+        )
+
+    # -- read-only ---------------------------------------------------------
+    def probe_root(self) -> None:
+        self.run("lsd", self.path(), "--max-depth", "1", timeout=120)
+
+    def about(self) -> dict:
+        res = self.run("about", f"{self.cfg.remote.remote_name}:", "--json", timeout=120)
+        return json.loads(res.out or "{}")
+
+    def free_gib(self) -> float | None:
+        try:
+            free = self.about().get("free")
+        except (RemoteError, json.JSONDecodeError):
+            return None
+        return None if free is None else free / GIB
+
+    def lsf(
+        self,
+        sub: str,
+        *,
+        dirs_only: bool = False,
+        files_only: bool = False,
+        recursive: bool = False,
+    ) -> list[str]:
+        args = ["lsf", self.path(sub)]
+        if dirs_only:
+            args.append("--dirs-only")
+        if files_only:
+            args.append("--files-only")
+        if recursive:
+            args.append("-R")
+        res = self.run(*args)
+        return [ln.rstrip("/") if dirs_only else ln for ln in res.out.splitlines() if ln]
+
+    def dir_exists(self, sub: str) -> bool:
+        try:
+            self.run("lsf", self.path(sub), "--max-depth", "1")
+        except RemoteError as exc:
+            if exc.code == 3 and not exc.auth:
+                return False
+            raise
+        return True
+
+    def cat(self, sub: str) -> str:
+        return self.run("cat", self.path(sub)).stdout.decode("utf-8", "replace")
+
+    # -- mutating ----------------------------------------------------------
+    def copy_up(self, local: Path, sub: str) -> None:
+        self.run(
+            "copy",
+            str(local),
+            self.path(sub),
+            *self._tuning(),
+            timeout=self.cfg.remote.upload_timeout_seconds,
+        )
+
+    def moveto(self, src_sub: str, dst_sub: str) -> None:
+        self.run("moveto", self.path(src_sub), self.path(dst_sub))
+
+    def purge(self, sub: str) -> None:
+        self.run("purge", self.path(sub))
+
+    def write_text(self, sub: str, text: str) -> None:
+        self.run("rcat", self.path(sub), input_bytes=text.encode("utf-8"))
+
+
+@dataclass
+class PromoteResult:
+    snapshot_name: str
+    remote_path: str
+    moved_to_archive: list[str] = field(default_factory=list)
+    retention: RetentionResult = field(default_factory=RetentionResult)
+    remote_free_gib: float | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def housekeeping_failed(self) -> bool:
+        return bool(self.warnings)
+
+
+def promote_and_archive(
+    rc: Rclone,
+    cfg: SnapshotConfig,
+    snapshot_dir: Path,
+    ts: str,
+    created: datetime,
+    *,
+    expected_files: list[str],
+    repo_count: int,
+    total_bytes: int,
+    archive_previous: bool = True,
+) -> PromoteResult:
+    """Upload ``snapshot_dir`` to a staging folder, promote it atomically, then housekeep.
+
+    Upload, verification and promotion failures raise ``RemoteError`` (run-fatal) with the
+    previous snapshot untouched. Failures after promotion (archiving, pointer, staging
+    sweep, retention) are returned as warnings because the new snapshot is already live.
+    """
+    r, ret = cfg.remote, cfg.retention
+    final = f"{r.snapshot_prefix}{ts}"
+    staging = f".staging-{final}"
+
+    rc.copy_up(snapshot_dir, staging)
+    present = set(rc.lsf(staging, files_only=True, recursive=True))
+    required = {ret.managed_marker, "MANIFEST.md", "manifest.json", *expected_files}
+    missing = sorted(required - present)
+    if missing:
+        raise RemoteError(
+            f"remote staging verification failed; missing {len(missing)} file(s): "
+            + ", ".join(missing[:5])
+        )
+    rc.moveto(staging, final)
+    result = PromoteResult(final, f"{r.remote_name}:{r.root_path}/{final}")
+    log.info("snapshot_promoted", snapshot=final)
+
+    pattern = snapshot_regex(r.snapshot_prefix)
+    if archive_previous and ret.archive_previous_on_promote:
+        try:
+            for name in rc.lsf("", dirs_only=True):
+                if pattern.match(name) and name != final:
+                    rc.moveto(name, f"{r.archive_subpath}/{name}")
+                    result.moved_to_archive.append(name)
+        except RunFatal as exc:
+            result.warnings.append(f"archiving previous snapshots failed: {exc}")
+
+    if r.write_latest_pointer:
+        try:
+            manifest_sha = sha256_text((snapshot_dir / "manifest.json").read_text("utf-8"))
+            rc.write_text(
+                r.latest_pointer_filename,
+                render_latest_pointer(final, created, repo_count, manifest_sha),
+            )
+        except (RunFatal, OSError) as exc:
+            result.warnings.append(f"updating {r.latest_pointer_filename} failed: {exc}")
+
+    try:
+        _sweep_stale_staging(rc, cfg, created)
+    except RunFatal as exc:
+        result.warnings.append(f"stale staging sweep failed: {exc}")
+
+    result.remote_free_gib = rc.free_gib()
+    if ret.enabled:
+        try:
+            result.retention = apply_retention(
+                rc,
+                r,
+                ret,
+                active_count=1,
+                active_bytes=total_bytes,
+                remote_free_gib=result.remote_free_gib,
+            )
+            result.warnings += result.retention.errors
+        except RunFatal as exc:
+            result.warnings.append(f"retention failed: {exc}")
+    return result
+
+
+def _sweep_stale_staging(rc: Rclone, cfg: SnapshotConfig, now: datetime) -> None:
+    from .retention import parse_snapshot_time
+
+    prefix = f".staging-{cfg.remote.snapshot_prefix}"
+    for name in rc.lsf("", dirs_only=True):
+        if not name.startswith(prefix):
+            continue
+        when = parse_snapshot_time(name[len(".staging-") :], cfg.remote.snapshot_prefix)
+        if when is not None and now.replace(tzinfo=None) - when > STALE_STAGING_AGE:
+            rc.purge(name)
