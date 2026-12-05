@@ -30,7 +30,7 @@ PATTERNS: dict[str, re.Pattern[str]] = {
             "aih" + "-fw",
             "sem" + "-kg",
             "cpp" + "-ec2",
-            "bms" + "-",
+            "b" + "ms-",
             "accen" + "ture",
             "serg" + "ei",
         ),

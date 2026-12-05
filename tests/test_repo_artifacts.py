@@ -65,7 +65,10 @@ def test_given_synthetic_placeholders_when_hygiene_runs_then_it_passes(tmp_path)
     repo = tiny_repo(
         tmp_path,
         "ok.md",
-        "path /home/user/projects and /Users/example/x, " + "owner example, TOKEN-1 and AIHX\n",
+        "path /home/"
+        + "user/projects and /Users/"
+        + "example/x, "
+        + "owner example, TOKEN-1 and AIHX\n",
     )
 
     assert hygiene(repo).returncode == 0
