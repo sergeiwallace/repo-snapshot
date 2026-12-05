@@ -47,7 +47,7 @@ def test_given_run_when_executed_then_trace_log_is_written_private_indexed_and_s
 def test_given_secret_env_value_in_a_remote_error_when_run_then_it_is_redacted_everywhere(
     sandbox, monkeypatch
 ):
-    token = "tok_live_9f8e7d6c5b4a"
+    token = "tok_live_" + "ab12" * 6
     sandbox.make_repo("alpha")
     monkeypatch.setenv("SERVICE_API_TOKEN", token)
     monkeypatch.setenv("FAKE_RCLONE_FAIL", "lsd")
