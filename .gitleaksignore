@@ -1,0 +1,2 @@
+# Synthetic token used only by the log-redaction test, present in one early commit; the fixture was later rewritten to a low-entropy pattern.
+f4c6693d624ba0d8d44ae298c9b246859308abea:tests/test_cli_logging.py:generic-api-key:50
