@@ -4,6 +4,7 @@ Environment:
   FAKE_RCLONE_ROOT   directory standing in for the cloud drive (``<root>/<remote>/<path>``)
   FAKE_RCLONE_LOG    JSON-lines file; every invocation appends ``{"argv": [...]}``
   FAKE_RCLONE_FAIL   comma list of ``<command>[:expired|:notfound]`` forcing that command to fail
+  FAKE_RCLONE_STDERR_EXTRA  text appended to the failure message (to test redaction)
   FAKE_RCLONE_FREE_BYTES  free space reported by ``about`` (default 30 TiB)
 """
 
@@ -14,8 +15,16 @@ import shutil
 import sys
 from pathlib import Path
 
-VALUE_FLAGS = {"--max-depth", "--transfers", "--checkers", "--tpslimit", "--retries",
-               "--low-level-retries", "--bwlimit", "--timeout"}
+VALUE_FLAGS = {
+    "--max-depth",
+    "--transfers",
+    "--checkers",
+    "--tpslimit",
+    "--retries",
+    "--low-level-retries",
+    "--bwlimit",
+    "--timeout",
+}
 BOOL_FLAGS = {"--json", "--dirs-only", "--files-only", "-R", "--recursive"}
 
 
@@ -55,11 +64,16 @@ def main(argv: list[str]) -> int:
     for item in filter(None, os.environ.get("FAKE_RCLONE_FAIL", "").split(",")):
         name, _, mode = item.partition(":")
         if name == cmd:
+            extra = os.environ.get("FAKE_RCLONE_STDERR_EXTRA", "")
             if mode == "notfound":
-                print("directory not found", file=sys.stderr)
+                print("directory not found", extra, file=sys.stderr)
                 return 3
-            print('Failed to create file system: couldn\'t login: oauth2: "invalid_grant" '
-                  '"Token has been expired or revoked."', file=sys.stderr)
+            print(extra, file=sys.stderr)
+            print(
+                'Failed to create file system: couldn\'t login: oauth2: "invalid_grant" '
+                '"Token has been expired or revoked."',
+                file=sys.stderr,
+            )
             return 1
 
     if cmd == "lsd":

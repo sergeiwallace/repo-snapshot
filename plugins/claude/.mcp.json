@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "repo-snapshot": {
+      "command": "repo-snapshot",
+      "args": ["mcp", "serve", "--transport", "stdio"]
+    }
+  }
+}

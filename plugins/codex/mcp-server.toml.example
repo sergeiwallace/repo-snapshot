@@ -1,0 +1,7 @@
+# Add this block to your Codex config.toml, using the absolute path from `command -v repo-snapshot`.
+[mcp_servers.repo-snapshot]
+command = "/absolute/path/to/repo-snapshot"
+args = ["mcp", "serve", "--transport", "stdio"]
+startup_timeout_sec = 20
+tool_timeout_sec = 3600
+enabled_tools = ["snapshot_run", "snapshot_sync", "snapshot_archive", "snapshot_status", "snapshot_doctor"]

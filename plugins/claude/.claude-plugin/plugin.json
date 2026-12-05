@@ -1,0 +1,6 @@
+{
+  "name": "repo-snapshot",
+  "version": "0.1.0",
+  "description": "Export local Git repositories to timestamped cloud-drive snapshots (runs the installed repo-snapshot CLI).",
+  "license": "MIT"
+}
