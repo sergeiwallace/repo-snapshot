@@ -203,18 +203,14 @@ class AllowedFingerprint(_Model):
     reason: str = Field(min_length=5)
 
 
-class SecretScanConfig(_Model):
-    enabled: bool = True
-    required: bool = True
-    tool: str = "gitleaks"
-    on_finding: Literal["fail_repo", "fail_run"] = "fail_repo"
-    timeout_seconds: float = Field(default=120, gt=0)
-    skip_custom_rules: list[str] = Field(default_factory=list)
-    allow_fingerprints: list[AllowedFingerprint] = Field(default_factory=list)
+class SkippedRules(_Model):
+    repo: str = Field(min_length=1, pattern=r"^[^\s:*?\[\]/]+$")
+    rules: list[str] = Field(min_length=1)
+    reason: str = Field(min_length=5)
 
-    @field_validator("skip_custom_rules")
+    @field_validator("rules")
     @classmethod
-    def _skip_is_not_builtin(cls, v: list[str]) -> list[str]:
+    def _rules_are_not_builtin(cls, v: list[str]) -> list[str]:
         builtin = sorted(set(v) & BUILTIN_RULE_IDS)
         if builtin:
             raise ValueError(
@@ -222,6 +218,16 @@ class SecretScanConfig(_Model):
                 "only a repo's own custom rule ids may be skipped"
             )
         return v
+
+
+class SecretScanConfig(_Model):
+    enabled: bool = True
+    required: bool = True
+    tool: str = "gitleaks"
+    on_finding: Literal["fail_repo", "fail_run"] = "fail_repo"
+    timeout_seconds: float = Field(default=120, gt=0)
+    skip_custom_rules: list[SkippedRules] = Field(default_factory=list)
+    allow_fingerprints: list[AllowedFingerprint] = Field(default_factory=list)
 
 
 class RemoteConfig(_Model):
