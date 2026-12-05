@@ -37,6 +37,17 @@ EXIT_CONFIG = 78
 TRACE = 5
 logging.addLevelName(TRACE, "TRACE")
 
+
+def _register_trace_level() -> None:
+    """Teach stdlib logging and structlog the ``trace`` level (numeric 5)."""
+    import structlog.stdlib
+
+    structlog.stdlib.LEVEL_TO_NAME[TRACE] = "trace"
+    if not hasattr(logging.Logger, "trace"):
+        logging.Logger.trace = (  # type: ignore[attr-defined]
+            lambda self, msg, *a, **k: self.log(TRACE, msg, *a, **k)
+        )
+
 # ---------------------------------------------------------------------------
 # errors and small helpers
 # ---------------------------------------------------------------------------
@@ -301,6 +312,7 @@ def start_logging(
     """
     import structlog
 
+    _register_trace_level()
     redactor = Redactor(env)
     now = utc_now()
     run_id = f"{now:%Y%m%dT%H%M%SZ}-{os.getpid()}"
@@ -366,6 +378,7 @@ def start_logging(
 def _ensure_structlog() -> None:
     import structlog
 
+    _register_trace_level()
     if structlog.is_configured():
         return
     logging.getLogger(_ROOT_LOGGER).addHandler(logging.NullHandler())

@@ -54,6 +54,9 @@ class Sandbox:
             f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "{self.git_log}"\nexec "{real_git}" "$@"\n'
         )
         shim.chmod(0o755)
+        nice = shutil.which("nice")
+        if nice:
+            (self.bin / "nice").symlink_to(nice)
         self._write_wrapper("rclone", FAKES / "fake_rclone.py")
         self._write_wrapper("gitleaks", FAKES / "fake_gitleaks.py")
 
@@ -69,7 +72,7 @@ class Sandbox:
             "XDG_STATE_HOME": str(self.home / ".local" / "state"),
             "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"),
             "GIT_CONFIG_NOSYSTEM": "1",
-            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "PATH": str(self.bin),  # only the shims: a removed tool is truly absent
             "FAKE_RCLONE_ROOT": str(self.drive),
             "FAKE_RCLONE_LOG": str(self.rclone_log),
         }
