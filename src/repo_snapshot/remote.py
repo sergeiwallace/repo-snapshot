@@ -233,6 +233,12 @@ def promote_and_archive(
     result = PromoteResult(final, f"{r.remote_name}:{r.root_path}/{final}")
     if resuming or (archiving and previous):
         result.promotion = "rename-and-sync"
+        absent = sorted(f for f in required if not (snapshot_dir / f).is_file())
+        if absent:
+            raise RemoteError(
+                f"the local snapshot is missing {len(absent)} file(s) ({', '.join(absent[:5])}); "
+                "nothing on the drive was changed"
+            )
         base = None if resuming else previous[-1]
         if base is not None:
             _rename_previous(rc, cfg, base, final, result)

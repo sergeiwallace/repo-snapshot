@@ -149,3 +149,32 @@ def test_given_final_folder_already_exists_when_run_then_sync_resumes_without_a_
     assert sandbox.calls_of("moveto") == [] and sandbox.calls_of("copy") == []
     assert (drive / done.snapshot_name / "zips" / "r.zip").is_file()
     assert not (drive / done.snapshot_name / MARKER).exists()
+
+
+def test_given_incomplete_local_tree_when_promoting_then_nothing_on_the_drive_changes(sandbox):
+    import pytest
+
+    from repo_snapshot.remote import Rclone, RemoteError, promote_and_archive
+    from repo_snapshot.runner import utc_now
+
+    sandbox.make_repo("r")
+    first_run_then_age_it(sandbox)
+    cfg = sandbox.load()
+    staged = sandbox.root / "half-built"
+    staged.mkdir()
+    (staged / "MANIFEST.md").write_text("# partial\n")
+
+    with pytest.raises(RemoteError, match="local snapshot is missing"):
+        promote_and_archive(
+            Rclone(cfg),
+            cfg,
+            staged,
+            "20260109-000000",
+            utc_now(),
+            expected_files=[".repo-snapshot-managed", "MANIFEST.md", "zips/r.zip"],
+            repo_count=1,
+            total_bytes=0,
+        )
+
+    assert {"copy", "moveto", "sync"}.isdisjoint(c[0] for c in sandbox.rclone_calls())
+    assert (sandbox.projects_drive / PREVIOUS / "zips" / "r.zip").is_file()
