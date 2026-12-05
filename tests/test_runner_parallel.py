@@ -218,6 +218,7 @@ def test_given_dry_run_when_run_then_nothing_is_written_locally_or_remotely(sand
     assert sorted(p.name for p in sandbox.projects_drive.iterdir()) == before_drive
     assert not (cfg.state_dir / "last-run.json").exists()
     assert {r.export_status for r in summary.repos} == {"PLANNED"}
+    assert any("no fetch was performed" in w for w in summary.warnings)
     mutating = {"copy", "moveto", "purge", "rcat", "mkdir", "delete"}
     assert not (mutating & {c[0] for c in sandbox.rclone_calls()})
     assert not any(" fetch" in c or " merge" in c for c in sandbox.git_calls())

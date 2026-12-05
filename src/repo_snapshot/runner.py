@@ -341,6 +341,11 @@ async def _process_repo(
 async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) -> None:
     pre = preflight(cfg, req)
     summary.warnings += pre.warnings
+    if req.skip_sync or req.dry_run or not cfg.sync.enabled:
+        summary.warnings.append(
+            "no fetch was performed (dry run, --skip-sync or sync disabled); "
+            "sync statuses and exported commits reflect the last fetched remote refs"
+        )
     discovery = await asyncio.to_thread(discover_repos, cfg, only=req.repos)
     summary.excluded = [{"name": e.name, "reason": e.reason} for e in discovery.excluded]
     log.info("discovered", repos=len(discovery.repos), excluded=len(discovery.excluded))

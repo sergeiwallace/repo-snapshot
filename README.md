@@ -72,7 +72,7 @@ Git read, `allowed_remote_owners` and `denied_remote_patterns` filter on the ori
 
 ## Logs
 
-Every command except `--help`, `--version`, `config` and `plugin` writes a trace-level log to
+`run`, `sync`, `export`, `archive`, `status`, `doctor` and `mcp serve` each write a trace-level log to
 `~/.logs/repo-snapshot/YYYY/MM/DD/repo-snapshot-<command>-<pid>-<UTC>.log` (mode 0600), appends to
 `.runs.jsonl`, updates `latest`, and redacts environment secrets and token shapes before writing.
 `repo-snapshot logs prune` applies the `[logging.retention]` budget. The last run summary is in

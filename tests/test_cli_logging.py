@@ -32,7 +32,7 @@ def test_given_run_when_executed_then_trace_log_is_written_private_indexed_and_s
     assert m and re.search(r"/\d{4}/\d{2}/\d{2}/", str(log))
     assert log.stat().st_mode & 0o777 == 0o600
     text = log.read_text()
-    assert "[trace" in text.lower() or "trace" in text  # trace-level lines reach the file
+    assert re.search(r"\[trace\s*\] exported", text)  # trace-level events reach the file
     assert "run_summary" in text and "repo=alpha" in text
     root = sandbox.home / ".logs" / "repo-snapshot"
     index = [json.loads(ln) for ln in (root / ".runs.jsonl").read_text().splitlines()]
