@@ -194,7 +194,15 @@ class Sandbox:
     def rclone_calls(self) -> list[list[str]]:
         if not self.rclone_log.exists():
             return []
-        return [json.loads(ln)["argv"] for ln in self.rclone_log.read_text().splitlines()]
+        records = [json.loads(ln) for ln in self.rclone_log.read_text().splitlines()]
+        return [r["argv"] for r in records if "argv" in r]
+
+    def rclone_transfers(self) -> list[list[str]]:
+        """One list per ``copy``/``sync`` call: the files whose content actually moved."""
+        if not self.rclone_log.exists():
+            return []
+        records = [json.loads(ln) for ln in self.rclone_log.read_text().splitlines()]
+        return [r["transferred"] for r in records if "transferred" in r]
 
     def calls_of(self, command: str) -> list[list[str]]:
         return [c for c in self.rclone_calls() if c and c[0] == command]

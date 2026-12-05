@@ -24,6 +24,7 @@ _AUTH = re.compile(
     re.IGNORECASE,
 )
 STALE_STAGING_AGE = timedelta(hours=24)
+SYNC_MARKER = ".sync-incomplete"
 
 
 class RemoteError(RunFatal):
@@ -139,6 +140,42 @@ class Rclone:
             timeout=self.cfg.remote.upload_timeout_seconds,
         )
 
+    def copy_within(self, src_sub: str, dst_sub: str, includes: list[str]) -> None:
+        filters = [arg for pat in includes for arg in ("--include", pat)]
+        self.run(
+            "copy",
+            self.path(src_sub),
+            self.path(dst_sub),
+            *filters,
+            *self._tuning(),
+            timeout=self.cfg.remote.upload_timeout_seconds,
+        )
+
+    def sync_up(self, local: Path, sub: str, *, protect: list[str]) -> None:
+        """Make ``sub`` match ``local``, sending only files whose content differs.
+
+        ``--checksum`` is what makes an unchanged repo skip: its zip is byte-identical
+        from day to day but carries a fresh modification time.
+        """
+        self.run(
+            "sync",
+            str(local),
+            self.path(sub),
+            "--checksum",
+            *[arg for pat in protect for arg in ("--exclude", pat)],
+            *self._tuning(),
+            timeout=self.cfg.remote.upload_timeout_seconds,
+        )
+
+    def size(self, sub: str, includes: list[str]) -> tuple[int, int]:
+        filters = [arg for pat in includes for arg in ("--include", pat)]
+        res = self.run("size", self.path(sub), "--json", *filters, timeout=600)
+        doc = json.loads(res.out or "{}")
+        return int(doc.get("count", 0)), int(doc.get("bytes", 0))
+
+    def delete_file(self, sub: str) -> None:
+        self.run("deletefile", self.path(sub))
+
     def moveto(self, src_sub: str, dst_sub: str) -> None:
         self.run("moveto", self.path(src_sub), self.path(dst_sub))
 
@@ -157,6 +194,7 @@ class PromoteResult:
     retention: RetentionResult = field(default_factory=RetentionResult)
     remote_free_gib: float | None = None
     warnings: list[str] = field(default_factory=list)
+    promotion: str = "stage-and-move"
 
     @property
     def housekeeping_failed(self) -> bool:
@@ -175,34 +213,47 @@ def promote_and_archive(
     total_bytes: int,
     archive_previous: bool = True,
 ) -> PromoteResult:
-    """Upload ``snapshot_dir`` to a staging folder, promote it atomically, then housekeep.
+    """Make ``snapshot_dir`` the live snapshot, then housekeep.
 
-    Upload, verification and promotion failures raise ``RemoteError`` (run-fatal) with the
-    previous snapshot untouched. Failures after promotion (archiving, pointer, staging
+    With a previous live snapshot to archive, the previous folder is renamed to the new
+    dated name and the staged tree is synced into it in place, so only changed files
+    upload (``rename-and-sync``). Otherwise the tree is uploaded whole to a staging folder
+    and moved into place (``stage-and-move``). Upload, verification and promotion failures
+    raise ``RemoteError`` (run-fatal); failures after promotion (archiving, pointer, staging
     sweep, retention) are returned as warnings because the new snapshot is already live.
     """
     r, ret = cfg.remote, cfg.retention
     final = f"{r.snapshot_prefix}{ts}"
-    staging = f".staging-{final}"
-
-    rc.copy_up(snapshot_dir, staging)
-    present = set(rc.lsf(staging, files_only=True, recursive=True))
-    required = {ret.managed_marker, "MANIFEST.md", "manifest.json", *expected_files}
-    missing = sorted(required - present)
-    if missing:
-        raise RemoteError(
-            f"remote staging verification failed; missing {len(missing)} file(s): "
-            + ", ".join(missing[:5])
-        )
-    rc.moveto(staging, final)
-    result = PromoteResult(final, f"{r.remote_name}:{r.root_path}/{final}")
-    log.info("snapshot_promoted", snapshot=final)
-
     pattern = snapshot_regex(r.snapshot_prefix)
-    if archive_previous and ret.archive_previous_on_promote:
+    archiving = archive_previous and ret.archive_previous_on_promote
+    previous = sorted(n for n in rc.lsf("", dirs_only=True) if pattern.match(n) and n != final)
+    resuming = rc.dir_exists(final)
+    required = {ret.managed_marker, "MANIFEST.md", "manifest.json", *expected_files}
+
+    result = PromoteResult(final, f"{r.remote_name}:{r.root_path}/{final}")
+    if resuming or (archiving and previous):
+        result.promotion = "rename-and-sync"
+        absent = sorted(f for f in required if not (snapshot_dir / f).is_file())
+        if absent:
+            raise RemoteError(
+                f"the local snapshot is missing {len(absent)} file(s) ({', '.join(absent[:5])}); "
+                "nothing on the drive was changed"
+            )
+        base = None if resuming else previous[-1]
+        if base is not None:
+            _rename_previous(rc, cfg, base, final, result)
+        _sync_into_place(rc, snapshot_dir, final, required)
+    else:
+        staging = f".staging-{final}"
+        rc.copy_up(snapshot_dir, staging)
+        _require_present(rc, staging, required, "remote staging verification")
+        rc.moveto(staging, final)
+    log.info("snapshot_promoted", snapshot=final, promotion=result.promotion)
+
+    if archiving:
         try:
-            for name in rc.lsf("", dirs_only=True):
-                if pattern.match(name) and name != final:
+            for name in previous:
+                if name not in result.moved_to_archive and rc.dir_exists(name):
                     rc.moveto(name, f"{r.archive_subpath}/{name}")
                     result.moved_to_archive.append(name)
         except RunFatal as exc:
@@ -238,6 +289,63 @@ def promote_and_archive(
         except RunFatal as exc:
             result.warnings.append(f"retention failed: {exc}")
     return result
+
+
+def _archive_filters(cfg: SnapshotConfig) -> list[str]:
+    """What the archive keeps of a superseded snapshot: manifests plus the full-content zips.
+
+    Each zip holds a repo's whole export, so the browsable tree is dropped; with zips
+    disabled the tree is the only content and is kept instead.
+    """
+    keep = [f"/{cfg.retention.managed_marker}", "/MANIFEST.md", "/manifest.json"]
+    return keep + (["/zips/**"] if cfg.export.emit_zips else ["/repos/**"])
+
+
+def _rename_previous(
+    rc: Rclone, cfg: SnapshotConfig, base: str, final: str, result: PromoteResult
+) -> None:
+    """Archive ``base``, flag it as mid-update, then rename it to ``final``.
+
+    A folder still carrying ``SYNC_MARKER`` is a half-updated copy of a snapshot an earlier
+    run already archived, so it is renamed again without being archived a second time.
+    """
+    r = cfg.remote
+    if SYNC_MARKER not in rc.lsf(base, files_only=True):
+        keep = _archive_filters(cfg)
+        target = f"{r.archive_subpath}/{base}"
+        rc.copy_within(base, target, keep)
+        want, got = rc.size(base, keep), rc.size(target, keep)
+        if want != got:
+            raise RemoteError(
+                f"archive copy of {base} did not verify (source {want[0]} file(s) / {want[1]} "
+                f"bytes, archive {got[0]} / {got[1]}); the live snapshot is untouched"
+            )
+        rc.write_text(f"{base}/{SYNC_MARKER}", "update in progress\n")
+        result.moved_to_archive.append(base)
+    rc.moveto(base, final)
+
+
+def _sync_into_place(rc: Rclone, snapshot_dir: Path, final: str, required: set[str]) -> None:
+    try:
+        rc.sync_up(snapshot_dir, final, protect=[f"/{SYNC_MARKER}"])
+        _require_present(rc, final, required, "remote verification after sync")
+        if SYNC_MARKER in rc.lsf(final, files_only=True):
+            rc.delete_file(f"{final}/{SYNC_MARKER}")
+    except RemoteError as exc:
+        raise RemoteError(
+            f"{exc}; {final} holds a partly updated snapshot and is flagged with {SYNC_MARKER}: "
+            "the next run resumes the sync into the same folder and never deletes it",
+            auth=exc.auth,
+            code=exc.code,
+        ) from exc
+
+
+def _require_present(rc: Rclone, sub: str, required: set[str], what: str) -> None:
+    missing = sorted(required - set(rc.lsf(sub, files_only=True, recursive=True)))
+    if missing:
+        raise RemoteError(
+            f"{what} failed; missing {len(missing)} file(s): " + ", ".join(missing[:5])
+        )
 
 
 def _sweep_stale_staging(rc: Rclone, cfg: SnapshotConfig, now: datetime) -> None:

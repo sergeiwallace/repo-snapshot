@@ -6,8 +6,12 @@ Environment:
   FAKE_RCLONE_FAIL   comma list of ``<command>[:expired|:notfound]`` forcing that command to fail
   FAKE_RCLONE_STDERR_EXTRA  text appended to the failure message (to test redaction)
   FAKE_RCLONE_FREE_BYTES  free space reported by ``about`` (default 30 TiB)
+
+``copy`` and ``sync`` also log ``{"transferred": [...]}`` naming the files whose content
+actually moved, and ``sync`` compares content (as ``--checksum`` does), never mtimes.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -25,7 +29,33 @@ VALUE_FLAGS = {
     "--bwlimit",
     "--timeout",
 }
-BOOL_FLAGS = {"--json", "--dirs-only", "--files-only", "-R", "--recursive"}
+LIST_FLAGS = {"--include", "--exclude"}
+BOOL_FLAGS = {"--json", "--dirs-only", "--files-only", "-R", "--recursive", "--checksum"}
+
+
+def _wanted(rel: str, includes: list[str], excludes: list[str]) -> bool:
+    def hit(pat: str) -> bool:
+        pat = pat.lstrip("/")
+        return rel.startswith(pat[:-2]) if pat.endswith("/**") else fnmatch.fnmatch(rel, pat)
+
+    if any(hit(p) for p in excludes):
+        return False
+    return not includes or any(hit(p) for p in includes)
+
+
+def _files(root: Path, includes: list[str], excludes: list[str]) -> dict[str, Path]:
+    return {
+        f.relative_to(root).as_posix(): f
+        for f in sorted(root.rglob("*"))
+        if f.is_file() and _wanted(f.relative_to(root).as_posix(), includes, excludes)
+    }
+
+
+def _record_transfers(names: list[str]) -> None:
+    log = os.environ.get("FAKE_RCLONE_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"transferred": sorted(names)}) + "\n")
 
 
 def resolve(spec: str) -> Path:
@@ -47,12 +77,17 @@ def main(argv: list[str]) -> int:
         print("rclone v1.99.0-fake")
         return 0
     flags: dict[str, str | bool] = {}
+    lists: dict[str, list[str]] = {}
     pos: list[str] = []
     i = 0
     while i < len(rest):
         a = rest[i]
         if a in VALUE_FLAGS:
             flags[a] = rest[i + 1]
+            i += 2
+            continue
+        if a in LIST_FLAGS:
+            lists.setdefault(a, []).append(rest[i + 1])
             i += 2
             continue
         if a in BOOL_FLAGS:
@@ -104,9 +139,47 @@ def main(argv: list[str]) -> int:
             names = [e.name + ("/" if e.is_dir() else "") for e in entries]
         print("\n".join(names))
         return 0
+    includes, excludes = lists.get("--include", []), lists.get("--exclude", [])
     if cmd == "copy":
-        src, dst = Path(pos[0]), resolve(pos[1])
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        src, dst = resolve(pos[0]), resolve(pos[1])
+        moved = []
+        for rel, f in _files(src, includes, excludes).items():
+            if not (dst / rel).is_file() or (dst / rel).read_bytes() != f.read_bytes():
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, dst / rel)
+                moved.append(rel)
+        dst.mkdir(parents=True, exist_ok=True)
+        _record_transfers(moved)
+        return 0
+    if cmd == "sync":
+        src, dst = resolve(pos[0]), resolve(pos[1])
+        dst.mkdir(parents=True, exist_ok=True)
+        wanted = _files(src, includes, excludes)
+        moved = []
+        for rel, f in wanted.items():
+            if not (dst / rel).is_file() or (dst / rel).read_bytes() != f.read_bytes():
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, dst / rel)
+                moved.append(rel)
+        for rel, f in _files(dst, [], excludes).items():
+            if rel not in wanted:
+                f.unlink()
+        _record_transfers(moved)
+        return 0
+    if cmd == "size":
+        p = resolve(pos[0])
+        if not p.is_dir():
+            print("directory not found", file=sys.stderr)
+            return 3
+        found = _files(p, includes, excludes).values()
+        print(json.dumps({"count": len(found), "bytes": sum(f.stat().st_size for f in found)}))
+        return 0
+    if cmd == "deletefile":
+        p = resolve(pos[0])
+        if not p.is_file():
+            print("object not found", file=sys.stderr)
+            return 3
+        p.unlink()
         return 0
     if cmd == "moveto":
         src, dst = resolve(pos[0]), resolve(pos[1])

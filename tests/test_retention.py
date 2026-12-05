@@ -83,11 +83,18 @@ def test_given_seeded_drive_when_run_completes_then_promote_archive_pointer_and_
     assert not (drive / ".staging-snapshot-20250101-000000").exists()
     pointer = (drive / "LATEST_SNAPSHOT.md").read_text()
     assert new in pointer and "How to Use This Snapshot" in pointer
-    # remote call order: upload to staging, promote by moveto, only then archive and purge
-    calls = [(c[0], c[1:3]) for c in sandbox.rclone_calls() if c[0] in {"copy", "moveto", "purge"}]
+    # remote call order: archive the previous folder, rename it to the new name, sync into it
+    calls = [
+        (c[0], c[1:3])
+        for c in sandbox.rclone_calls()
+        if c[0] in {"copy", "moveto", "sync", "purge"}
+    ]
     verbs = [v for v, _ in calls]
-    assert verbs[0] == "copy" and "staging" in calls[0][1][1]
-    assert verbs[1] == "moveto" and calls[1][1][0].endswith(f".staging-{new}")
+    assert verbs[0] == "copy" and calls[0][1][1].endswith(
+        "Archive/snapshots/snapshot-20261201-221000"
+    )
+    assert verbs[1] == "moveto" and calls[1][1][1].endswith(f"/{new}")
+    assert verbs[2] == "sync" and calls[2][1][1].endswith(f"/{new}")
     purged = {args[0].rsplit("/", 1)[1] for v, args in calls if v == "purge"}
     assert purged == EXPECTED_PRUNED | {".staging-snapshot-20250101-000000"}
     assert all(

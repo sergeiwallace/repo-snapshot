@@ -11,11 +11,33 @@ Each run, in parallel and per repository:
 2. exports committed content with `git archive` as `zips/<repo>.zip` plus a browsable
    `repos/<repo>/` tree with identical contents and a SHA-256 for every zip,
 3. blocks any repo that contains secret-looking filenames or a `gitleaks` finding before upload,
-4. uploads to a staging folder, promotes it atomically with a server-side rename, archives the
-   previous snapshot and applies daily/weekly/monthly retention.
+4. promotes the new snapshot, archives the previous one and applies daily/weekly/monthly
+   retention.
 
 One failing repo never stops the others. Only run-level failures (no `rclone`, expired drive
-login, nothing exported) abort the run, and they leave the previous snapshot untouched.
+login, nothing exported) abort the run.
+
+### How a snapshot is promoted
+
+With no previous snapshot on the drive, the tree uploads whole to a staging folder and moves
+into place with one server-side rename. Every later run renames and syncs instead, so a day
+with few changes uploads few files:
+
+1. the previous snapshot's manifests and zips are copied into the archive folder and read back
+   (file count and bytes must match) before anything else moves; the browsable tree is not
+   archived because each zip holds the repo's full content;
+2. the previous folder gets a `.sync-incomplete` flag, then is renamed to the new dated name in
+   one Drive operation;
+3. the staged tree is synced into it with `rclone sync --checksum`, so an unchanged repo's zip
+   (byte-identical from day to day) is not sent again;
+4. the flag is removed once every expected file is present.
+
+If the copy or its read-back fails, the run stops with the previous snapshot untouched. If the
+sync fails after the rename, the run exits non-zero and the folder keeps its `.sync-incomplete`
+flag. The next run renames it again and finishes the sync into the same folder. It never
+deletes it, and never archives it a second time. Until then `LATEST_SNAPSHOT.md` still names the
+previous snapshot. `--skip-archive` keeps the old behaviour: a full upload to a new folder, with
+the previous one left in place.
 
 It works with no AI client at all. The same operations are also an MCP server and a portable
 skill for Claude Code, Codex and Antigravity.
