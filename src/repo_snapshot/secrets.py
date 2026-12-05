@@ -111,8 +111,9 @@ async def scan_staged_repo(
     """Scan one repo's staged output; call before anything is uploaded.
 
     A finding is dropped only when its fingerprint ``<repo>:<file>:<rule>:<line>`` is listed in
-    ``cfg.allow_fingerprints``, or its rule is in ``cfg.skip_custom_rules`` and is defined by the
-    repo's own gitleaks config. Every other finding, a built-in rule above all, still blocks.
+    ``cfg.allow_fingerprints``, or its rule is skipped for this repo in ``cfg.skip_custom_rules``
+    and is defined by the repo's own gitleaks config. Every other finding, a built-in rule above
+    all, still blocks.
     """
     findings: list[SecretFinding] = []
     if tree is not None and tree.is_dir():
@@ -166,7 +167,8 @@ async def scan_staged_repo(
             except (json.JSONDecodeError, OSError):
                 raw = []
         allowed = {a.fingerprint for a in cfg.allow_fingerprints}
-        skippable = (set(cfg.skip_custom_rules) & _custom_rule_ids(tree)) - BUILTIN_RULE_IDS
+        listed = {r for s in cfg.skip_custom_rules if s.repo == repo for r in s.rules}
+        skippable = (listed & _custom_rule_ids(tree)) - BUILTIN_RULE_IDS
         n_allowed = n_skipped = 0
         for item in raw:
             if not isinstance(item, dict):

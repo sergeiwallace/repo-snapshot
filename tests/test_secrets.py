@@ -128,6 +128,14 @@ def allow(fingerprint, reason="reviewed fixture"):
     )
 
 
+def skip(repo, *rules, reason="privacy rules of the repo, reviewed"):
+    ids = ", ".join(f'"{r}"' for r in rules)
+    return (
+        f'[[secret_scan.skip_custom_rules]]\nrepo = "{repo}"\nrules = [{ids}]\n'
+        f'reason = "{reason}"\n'
+    )
+
+
 def test_given_reviewed_fingerprint_when_scanned_then_repo_uploads_and_run_says_so(sandbox):
     sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
     cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
@@ -163,7 +171,7 @@ def test_given_fingerprint_for_other_repo_when_scanned_then_it_does_not_apply(sa
 
 def test_given_custom_privacy_rule_listed_and_defined_by_repo_when_scanned_then_skipped(sandbox):
     sandbox.make_repo("mine", {".gitleaks.toml": OWN_RULE, "doc.md": f"path {PRIVACY}\n"})
-    cfg = sandbox.load('[secret_scan]\nskip_custom_rules = ["fake-privacy"]\n')
+    cfg = sandbox.load(skip("mine", "fake-privacy"))
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -173,7 +181,7 @@ def test_given_custom_privacy_rule_listed_and_defined_by_repo_when_scanned_then_
 
 def test_given_rule_listed_but_not_defined_by_the_repo_when_scanned_then_it_still_blocks(sandbox):
     sandbox.make_repo("mine", {"doc.md": f"path {PRIVACY}\n"})
-    cfg = sandbox.load('[secret_scan]\nskip_custom_rules = ["fake-privacy"]\n')
+    cfg = sandbox.load(skip("mine", "fake-privacy"))
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -182,7 +190,7 @@ def test_given_rule_listed_but_not_defined_by_the_repo_when_scanned_then_it_stil
 
 def test_given_builtin_rule_in_skip_list_when_scanned_then_it_still_blocks(sandbox):
     sandbox.make_repo("mine", {".gitleaks.toml": OWN_RULE, "notes.txt": f"key = {LEAK}\n"})
-    cfg = sandbox.load('[secret_scan]\nskip_custom_rules = ["fake-privacy"]\n')
+    cfg = sandbox.load(skip("mine", "fake-privacy"))
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -220,7 +228,7 @@ def test_given_builtin_rule_id_in_skip_list_when_loading_then_config_is_refused_
     from repo_snapshot._foundation import ConfigError
 
     with pytest.raises(ConfigError) as err:
-        sandbox.load('[secret_scan]\nskip_custom_rules = ["generic-api-key"]\n')
+        sandbox.load(skip("mine", "generic-api-key"))
 
     assert "generic-api-key" in str(err.value)
     assert "8.30.1" in str(err.value)
@@ -231,7 +239,7 @@ def test_given_repo_redefines_builtin_id_and_skip_names_it_when_scanned_then_it_
 ):
     import asyncio
 
-    from repo_snapshot.config import SecretScanConfig
+    from repo_snapshot.config import SecretScanConfig, SkippedRules
     from repo_snapshot.secrets import BLOCKED, scan_staged_repo
 
     tree = sandbox.make_repo(
@@ -241,7 +249,9 @@ def test_given_repo_redefines_builtin_id_and_skip_names_it_when_scanned_then_it_
         enabled=True,
         tool="gitleaks",
         timeout_seconds=30,
-        skip_custom_rules=["generic-api-key"],
+        skip_custom_rules=[
+            SkippedRules.model_construct(repo="mine", rules=["generic-api-key"], reason="unchecked")
+        ],
         allow_fingerprints=[],
     )
 
@@ -263,3 +273,46 @@ def test_given_finding_without_line_when_fingerprint_names_line_1_then_it_still_
     summary = snapshot_run(cfg, RunRequest())
 
     assert summary.repos[0].export_status == "BLOCKED_SECRET"
+
+
+def test_given_skip_for_another_repo_when_scanned_then_this_repo_still_blocks(sandbox):
+    sandbox.make_repo("mine", {".gitleaks.toml": OWN_RULE, "doc.md": f"path {PRIVACY}\n"})
+    cfg = sandbox.load(skip("elsewhere", "fake-privacy"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+
+
+def test_given_skip_without_reason_or_rules_when_loading_then_config_is_refused(sandbox):
+    import pytest
+
+    from repo_snapshot._foundation import ConfigError
+
+    for bad in (
+        '[[secret_scan.skip_custom_rules]]\nrepo = "mine"\nrules = ["fake-privacy"]\n',
+        '[[secret_scan.skip_custom_rules]]\nrepo = "mine"\nrules = []\nreason = "reviewed ok"\n',
+        skip("a/b", "fake-privacy"),
+    ):
+        with pytest.raises(ConfigError):
+            sandbox.load(bad)
+
+
+def test_given_installed_gitleaks_when_compared_then_vendored_builtin_ids_match_its_version():
+    import re
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from repo_snapshot.gitleaks_builtin_rules import GITLEAKS_BUILTIN_VERSION
+
+    exe = shutil.which("gitleaks")
+    if exe is None:
+        pytest.skip("gitleaks is not installed")
+    out = subprocess.run([exe, "version"], capture_output=True, text=True, check=False).stdout
+    found = re.search(r"\d+\.\d+\.\d+", out)
+    assert found is not None
+    assert found.group(0) == GITLEAKS_BUILTIN_VERSION, (
+        "refresh gitleaks_builtin_rules.py from config/gitleaks.toml at the installed tag"
+    )
