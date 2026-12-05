@@ -24,6 +24,10 @@ dependencies = [
 [project.optional-dependencies]
 mcp = ["mcp>=2.3,<3"]
 
+[project.urls]
+Homepage = "https://github.com/sergeiwallace/repo-snapshot"
+Issues = "https://github.com/sergeiwallace/repo-snapshot/issues"
+
 [project.scripts]
 repo-snapshot = "repo_snapshot.cli:main"
 
