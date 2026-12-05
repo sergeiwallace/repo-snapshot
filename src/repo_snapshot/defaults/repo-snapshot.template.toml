@@ -1,0 +1,182 @@
+# repo-snapshot configuration template
+# Copy to ~/.config/repo-snapshot/config.toml and customize for your environment.
+schema_version = 1
+
+[source]
+# Root directory containing local Git checkouts to inspect.
+projects_dir = "~/projects"
+# "discover" scans projects_dir/* for Git repos; "explicit" exports only include_repos.
+discovery_mode = "discover"
+# Explicit repository directory names always included when present under projects_dir.
+include_repos = []
+# Directory names or globs strictly excluded before any Git or filesystem inspection.
+exclude_repos = [
+  "work-*",
+  "client-*",
+  "tmp-*",
+]
+# Optional allowlist of remote URL owner/org prefixes (empty = allow any remote owner).
+# When non-empty, repos whose origin remote does not match are skipped unless listed in include_repos.
+allowed_remote_owners = []
+# Remote URL substrings that force exclusion even if the folder name does not match exclude_repos.
+denied_remote_patterns = []
+# Never follow symlinks when enumerating projects_dir entries.
+follow_symlinks = false
+
+[sync]
+enabled = true
+# Remote name to fetch from.
+remote = "origin"
+# Fetch pruning and tag policy (keeps network traffic low).
+fetch_prune = true
+fetch_no_tags = true
+# Fast-forward clean local default branch to remote tracking branch when behind.
+fast_forward_clean_main = true
+# Never commit, stash, reset, push, or mutate linked worktrees.
+touch_worktrees = false
+# Optional advisory lock filename inside <git-common-dir> to wait on before moving HEAD.
+main_tree_lock_name = ""
+main_tree_lock_wait_seconds = 60
+# Per-repo sync timeout in seconds.
+timeout_seconds = 120
+# Optional external sync command adapter (empty = native git).
+external_sync_command = []
+
+[export]
+# Export both single-file zip archives and browsable extracted directory trees.
+emit_zips = true
+emit_browsable_tree = true
+emit_json_manifest = true
+# Which Git ref to export via `git archive`:
+# - "remote_or_ahead_local": origin/<default> normally, or local HEAD if strictly ahead of remote
+# - "remote_only": always origin/<default>
+# - "head_only": always local HEAD
+ref_policy = "remote_or_ahead_local"
+# Default branch candidates checked in order when origin/HEAD is absent.
+default_branches = ["main", "master"]
+# Staging directory on local disk (cleaned up on completion).
+staging_root = ""
+# Minimum local free disk space (MiB) required before staging begins.
+min_local_free_mib = 2048
+# Path globs stripped from both zips and browsable trees (in addition to git-tracked-only archive).
+exclude_paths = [
+  ".git/**",
+  ".venv/**",
+  "venv/**",
+  "node_modules/**",
+  "__pycache__/**",
+  ".pytest_cache/**",
+  ".ruff_cache/**",
+  ".mypy_cache/**",
+  "**/.env",
+  "**/.env.*",
+  "**/*.pem",
+  "**/*.key",
+  "**/.credentials.json",
+  "**/auth.json",
+  "**/id_rsa*",
+  "**/id_ed25519*",
+]
+# Per-repo extra path exclusions: { repo_name = ["glob1", "glob2"] }
+repo_exclude_paths = {}
+# Per-repo export timeout in seconds.
+timeout_seconds = 300
+
+[secret_scan]
+# Run secret scan on the staged export before any remote upload.
+enabled = true
+# If true, missing gitleaks binary aborts the run before upload; if false, falls back to path denylist with warning.
+required = true
+# Scanner executable name (resolved on PATH).
+tool = "gitleaks"
+# "fail_repo" excludes the offending repo and continues (exit 10); "fail_run" aborts the entire snapshot (exit 3).
+on_finding = "fail_repo"
+# Per-repo scan timeout in seconds.
+timeout_seconds = 120
+
+[remote]
+# Transport backend (v1 supports "rclone").
+backend = "rclone"
+# Configured rclone remote name (credentials live in rclone, never in this file).
+remote_name = "gdrive"
+# Root folder on the remote where snapshots live.
+root_path = "Projects"
+# Subfolder under root_path where archived snapshots are moved.
+archive_subpath = "Archive/snapshots"
+# Snapshot folder naming prefix and UTC/local timestamp format.
+snapshot_prefix = "snapshot-"
+timestamp_timezone = "local"
+# Write a human-readable pointer file at <root_path>/LATEST_SNAPSHOT.md after promotion.
+write_latest_pointer = true
+latest_pointer_filename = "LATEST_SNAPSHOT.md"
+# rclone transfer tuning.
+transfers = 4
+checkers = 8
+tpslimit = 8
+retries = 3
+low_level_retries = 10
+upload_timeout_seconds = 1800
+# Optional bandwidth cap (empty = unlimited, e.g. "20M").
+bwlimit = ""
+
+[retention]
+enabled = true
+# Move older snapshot-* folders out of root_path into archive_subpath after promoting the new snapshot.
+archive_previous_on_promote = true
+# Tiered retention counts applied inside archive_subpath.
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 3
+# Hard safety floor: never prune below this total count of managed snapshots (active + archived).
+min_keep_snapshots = 3
+# Space-pressure thresholds (evaluated via `rclone about --json` and managed snapshot sizes).
+max_total_snapshot_gib = 50.0
+min_remote_free_gib = 100.0
+# Hard safety invariant: never delete the active or last-known-good complete snapshot.
+protect_last_known_good = true
+# Marker filename written inside every managed snapshot directory; retention refuses to delete dirs without it.
+managed_marker = ".repo-snapshot-managed"
+
+[execution]
+# Bounded parallel worker pool size for per-repo sync/export/scan subprocesses.
+max_workers = 4
+# Process niceness on POSIX systems (0..19).
+nice = 19
+# Single-instance advisory lock timeout in seconds (0 = fail immediately if another run is active).
+lock_wait_seconds = 0
+# State directory for lockfile, last-run JSON summary, and run history.
+state_dir = "~/.local/state/repo-snapshot"
+
+[logging]
+enabled = true
+scope = "machine"
+
+[logging.console]
+level = "info"
+stream = "stderr"
+
+[logging.file]
+level = "trace"
+
+[logging.files]
+root = "auto"
+date_dirs = "%Y/%m/%d"
+name = "{cli}-{command}-{pid}-{ts:%Y%m%dT%H%M%SZ}"
+extensions = ["log"]
+require_timestamp = true
+
+[logging.retention]
+enabled = true
+max_total_size = "512MiB"
+keep_free = "5%"
+prune_to = "80%"
+keep_newest = 30
+check_frequency = "1 day"
+
+[mcp]
+enabled = true
+expose = ["snapshot_run", "snapshot_sync", "snapshot_archive", "snapshot_status", "snapshot_doctor"]
+transports = ["stdio"]
+http_bind = "127.0.0.1"
+allowed_origins = []
+call_timeout_seconds = 3600
