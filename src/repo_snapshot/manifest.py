@@ -149,17 +149,20 @@ def render_manifest_json(m: ManifestInput, *, include_tree: bool = True) -> str:
 
 
 def render_marker(snapshot_name: str, created: datetime) -> str:
-    return json.dumps(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "tool": TOOL,
-            "tool_version": __version__,
-            "snapshot_name": snapshot_name,
-            "created_at_utc": f"{created:%Y-%m-%dT%H:%M:%SZ}",
-        },
-        indent=2,
-        sort_keys=True,
-    ) + "\n"
+    return (
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "tool": TOOL,
+                "tool_version": __version__,
+                "snapshot_name": snapshot_name,
+                "created_at_utc": f"{created:%Y-%m-%dT%H:%M:%SZ}",
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
 
 
 def sha256_text(text: str) -> str:
@@ -174,6 +177,5 @@ def render_latest_pointer(
         f"- Active snapshot folder: `{snapshot_name}/`\n"
         f"- Created (UTC): {created:%Y-%m-%dT%H:%M:%SZ}\n"
         f"- Repositories: {repo_count}\n"
-        f"- manifest.json SHA-256: {manifest_json_sha256}\n\n"
-        + consumer_block()
+        f"- manifest.json SHA-256: {manifest_json_sha256}\n\n" + consumer_block()
     )

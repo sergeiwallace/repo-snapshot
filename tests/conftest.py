@@ -17,7 +17,11 @@ FAKES = Path(__file__).parent / "fakes"
 
 def git(*args: str, cwd: Path | str) -> str:
     res = subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     return res.stdout.strip()
 
@@ -44,8 +48,13 @@ class Sandbox:
         self.rclone_log = root / "rclone-calls.jsonl"
         self.config_path = root / "config.toml"
         self.state_dir = self.home / "state"
-        for d in (self.home, self.projects, self.origins, self.bin,
-                  self.drive / "gdrive" / "Projects"):
+        for d in (
+            self.home,
+            self.projects,
+            self.origins,
+            self.bin,
+            self.drive / "gdrive" / "Projects",
+        ):
             d.mkdir(parents=True, exist_ok=True)
         self.git_log = root / "git-calls.log"
         real_git = shutil.which("git")
@@ -132,8 +141,11 @@ class Sandbox:
             "schema_version": 1,
             "source": {"projects_dir": str(self.projects), "exclude_repos": ["tmp-*"]},
             "export": {"min_local_free_mib": 1},
-            "remote": {"remote_name": "gdrive", "root_path": "Projects",
-                       "timestamp_timezone": "utc"},
+            "remote": {
+                "remote_name": "gdrive",
+                "root_path": "Projects",
+                "timestamp_timezone": "utc",
+            },
             "execution": {"state_dir": str(self.state_dir), "max_workers": 4},
         }
 
@@ -169,7 +181,11 @@ class Sandbox:
         """Run the real CLI as a subprocess with the sandbox environment."""
         res = subprocess.run(
             [sys.executable, "-m", "repo_snapshot.cli", *args],
-            capture_output=True, text=True, env=dict(os.environ), cwd=self.root, timeout=300,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            cwd=self.root,
+            timeout=300,
         )
         if check and res.returncode:
             raise AssertionError(f"exit {res.returncode}\n{res.stdout}\n{res.stderr}")
@@ -183,8 +199,9 @@ class Sandbox:
     def calls_of(self, command: str) -> list[list[str]]:
         return [c for c in self.rclone_calls() if c and c[0] == command]
 
-    def seed_snapshot(self, where: str, name: str, *, managed: bool = True,
-                      total_bytes: int = 1000) -> Path:
+    def seed_snapshot(
+        self, where: str, name: str, *, managed: bool = True, total_bytes: int = 1000
+    ) -> Path:
         d = self.projects_drive / where / name if where else self.projects_drive / name
         d.mkdir(parents=True, exist_ok=True)
         (d / "MANIFEST.md").write_text("# seeded\n")

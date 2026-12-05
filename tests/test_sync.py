@@ -117,7 +117,9 @@ def test_given_unreachable_origin_when_synced_then_sync_error_but_default_branch
     assert res.default_branch == "main"
 
 
-def test_given_classify_mode_when_origin_advanced_then_nothing_is_fetched_and_head_is_unmoved(sandbox):
+def test_given_classify_mode_when_origin_advanced_then_nothing_is_fetched_and_head_is_unmoved(
+    sandbox,
+):
     work = sandbox.make_repo("r")
     sandbox.push_upstream_commit("r", "new.txt", "x\n")
     head = git("rev-parse", "HEAD", cwd=work)
@@ -145,7 +147,8 @@ def test_given_sync_run_when_inspecting_git_calls_then_no_destructive_command_is
 
 def test_given_sync_module_source_when_scanned_then_no_destructive_git_verb_appears():
     tree = ast.parse(Path(sync_module.__file__).read_text())
-    literals = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
-                and isinstance(n.value, str)}
+    literals = {
+        n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    }
     banned = {"reset", "clean", "stash", "rebase", "commit", "push", "checkout", "restore"}
     assert not (banned & literals)

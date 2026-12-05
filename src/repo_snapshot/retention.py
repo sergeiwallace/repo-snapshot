@@ -90,12 +90,16 @@ def plan_retention(
             )
         elif tiers[s.name]:
             decisions[s.name] = Decision(
-                s.name, "keep", "within " + "/".join(tiers[s.name]) + " tier", tiers[s.name],
+                s.name,
+                "keep",
+                "within " + "/".join(tiers[s.name]) + " tier",
+                tiers[s.name],
                 s.total_bytes,
             )
         else:
             decisions[s.name] = Decision(
-                s.name, "prune",
+                s.name,
+                "prune",
                 f"outside {cfg.keep_daily}d/{cfg.keep_weekly}w/{cfg.keep_monthly}m",
                 bytes=s.total_bytes,
             )
@@ -147,7 +151,9 @@ class RetentionResult:
     errors: list[str] = field(default_factory=list)
 
 
-def list_archive(rc: Rclone, remote: RemoteConfig, retention: RetentionConfig) -> list[ArchivedSnapshot]:
+def list_archive(
+    rc: Rclone, remote: RemoteConfig, retention: RetentionConfig
+) -> list[ArchivedSnapshot]:
     archive = remote.archive_subpath
     if not rc.dir_exists(archive):
         return []
@@ -180,7 +186,10 @@ def apply_retention(
 ) -> RetentionResult:
     snaps = list_archive(rc, remote, retention)
     decisions = plan_retention(
-        snaps, retention, active_count=active_count, active_bytes=active_bytes,
+        snaps,
+        retention,
+        active_count=active_count,
+        active_bytes=active_bytes,
         remote_free_gib=remote_free_gib,
     )
     result = RetentionResult(decisions=decisions)

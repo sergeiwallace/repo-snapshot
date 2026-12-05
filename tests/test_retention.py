@@ -10,17 +10,27 @@ from repo_snapshot.retention import ArchivedSnapshot, plan_retention
 from repo_snapshot.runner import ArchiveRequest, RunRequest, snapshot_archive, snapshot_run
 
 MANAGED_ARCHIVE = [
-    "20261130-120000", "20261129-120000", "20261128-120000", "20261127-120000",
-    "20261126-120000", "20261125-120000", "20261124-120000",  # seven daily
+    "20261130-120000",
+    "20261129-120000",
+    "20261128-120000",
+    "20261127-120000",
+    "20261126-120000",
+    "20261125-120000",
+    "20261124-120000",  # seven daily
     "20261123-120000",  # same ISO week as the 29th, outside the daily window: pruned
-    "20261116-120000", "20261109-120000",  # weekly keeps
+    "20261116-120000",
+    "20261109-120000",  # weekly keeps
     "20261102-120000",  # fifth week: pruned
-    "20261026-120000", "20260926-120000",  # monthly keeps
-    "20260826-120000", "20260726-120000",  # older months: pruned
+    "20261026-120000",
+    "20260926-120000",  # monthly keeps
+    "20260826-120000",
+    "20260726-120000",  # older months: pruned
 ]
 EXPECTED_PRUNED = {
-    "snapshot-20261123-120000", "snapshot-20261102-120000",
-    "snapshot-20260826-120000", "snapshot-20260726-120000",
+    "snapshot-20261123-120000",
+    "snapshot-20261102-120000",
+    "snapshot-20260826-120000",
+    "snapshot-20260726-120000",
 }
 
 
@@ -82,7 +92,8 @@ def test_given_seeded_drive_when_run_completes_then_promote_archive_pointer_and_
     assert purged == EXPECTED_PRUNED | {".staging-snapshot-20250101-000000"}
     assert all(
         "/Archive/snapshots/" in args[0] or ".staging-" in args[0]
-        for v, args in calls if v == "purge"
+        for v, args in calls
+        if v == "purge"
     )
 
 
@@ -210,18 +221,17 @@ def test_given_no_tiers_when_planning_then_min_keep_floor_rescues_the_newest_and
     assert decisions["snapshot-20261104-000000"].reason == "last known good"
     assert decisions["snapshot-20261103-000000"].reason == "min_keep_snapshots floor"
     assert {n for n, d in decisions.items() if d.action == "prune"} == {
-        "snapshot-20261102-000000", "snapshot-20261101-000000"
+        "snapshot-20261102-000000",
+        "snapshot-20261101-000000",
     }
 
 
 def test_given_space_pressure_when_planning_then_oldest_go_first_but_never_below_floor_or_pinned():
     cfg = RetentionConfig(keep_daily=10, min_keep_snapshots=3, max_total_snapshot_gib=1.0)
     gib = 1024**3
-    s = snaps("20261105-000000", "20261104-000000", "20261103-000000", "20261102-000000",
-              size=gib)
+    s = snaps("20261105-000000", "20261104-000000", "20261103-000000", "20261102-000000", size=gib)
 
-    decisions = {d.name: d.action for d in plan_retention(s, cfg, active_count=1,
-                                                          active_bytes=gib)}
+    decisions = {d.name: d.action for d in plan_retention(s, cfg, active_count=1, active_bytes=gib)}
 
     assert decisions["snapshot-20261105-000000"] == "keep"  # last known good
     assert decisions["snapshot-20261102-000000"] == "prune"
@@ -231,13 +241,18 @@ def test_given_space_pressure_when_planning_then_oldest_go_first_but_never_below
 
 
 def test_given_low_remote_free_space_when_planning_then_prunes_oldest_until_threshold_is_met():
-    cfg = RetentionConfig(keep_daily=10, min_keep_snapshots=2, min_remote_free_gib=100.0,
-                          max_total_snapshot_gib=1000.0)
+    cfg = RetentionConfig(
+        keep_daily=10,
+        min_keep_snapshots=2,
+        min_remote_free_gib=100.0,
+        max_total_snapshot_gib=1000.0,
+    )
     gib = 1024**3
     s = snaps("20261105-000000", "20261104-000000", "20261103-000000", size=60 * gib)
 
-    decisions = {d.name: d.action for d in plan_retention(s, cfg, active_count=1,
-                                                          remote_free_gib=50.0)}
+    decisions = {
+        d.name: d.action for d in plan_retention(s, cfg, active_count=1, remote_free_gib=50.0)
+    }
 
     # freeing one 60 GiB snapshot reaches 110 GiB free: only the oldest is pruned
     assert decisions == {

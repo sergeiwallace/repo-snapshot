@@ -62,8 +62,15 @@ def test_given_denied_remote_pattern_when_discovering_then_repo_is_excluded_even
 def test_given_credentials_in_remote_when_discovering_then_url_is_stripped(sandbox):
     work = sandbox.make_repo("leaky")
     subprocess.run(
-        ["git", "remote", "set-url", "origin", "https://user:pa55w0rd@github.com/example/leaky.git"],
-        cwd=work, check=True,
+        [
+            "git",
+            "remote",
+            "set-url",
+            "origin",
+            "https://user:pa55w0rd@github.com/example/leaky.git",
+        ],
+        cwd=work,
+        check=True,
     )
 
     found = discover_repos(sandbox.load())

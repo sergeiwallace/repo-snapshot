@@ -184,5 +184,7 @@ def test_given_full_run_when_manifest_written_then_zip_sha256_matches_in_markdow
     assert summary.exit_code == 10
     assert manifest_json["repos"][0]["zip_sha256"] == expected
     assert expected in (snap_dir / "MANIFEST.md").read_text()
-    header = [ln for ln in (snap_dir / "MANIFEST.md").read_text().splitlines() if ln.startswith("| Repo")]
+    header = [
+        ln for ln in (snap_dir / "MANIFEST.md").read_text().splitlines() if ln.startswith("| Repo")
+    ]
     assert "Zip SHA-256" in header[0] and "Sync Status" in header[0]

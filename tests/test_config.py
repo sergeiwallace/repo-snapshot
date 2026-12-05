@@ -60,7 +60,7 @@ def test_given_missing_config_file_when_run_then_exit_78(sandbox):
 def test_given_config_in_every_layer_when_loaded_then_highest_precedence_wins(sandbox):
     user = sandbox.home / ".config" / "repo-snapshot" / "config.toml"
     user.parent.mkdir(parents=True)
-    user.write_text("[execution]\nmax_workers = 2\nnice = 5\n[remote]\nroot_path = \"FromUser\"\n")
+    user.write_text('[execution]\nmax_workers = 2\nnice = 5\n[remote]\nroot_path = "FromUser"\n')
     explicit = sandbox.root / "explicit.toml"
     explicit.write_text("[execution]\nmax_workers = 3\n")
     env = {"REPO_SNAPSHOT_EXECUTION__MAX_WORKERS": "6"}
@@ -102,8 +102,15 @@ def test_given_invalid_value_when_loaded_then_error_names_key_and_source_layer(s
 def test_given_config_show_effective_when_run_then_output_round_trips_as_toml(sandbox):
     import tomllib
 
-    res = sandbox.cli("config", "show", "--config", str(sandbox.write_config()),
-                      "--set", "execution.max_workers=2", "--effective")
+    res = sandbox.cli(
+        "config",
+        "show",
+        "--config",
+        str(sandbox.write_config()),
+        "--set",
+        "execution.max_workers=2",
+        "--effective",
+    )
 
     assert res.returncode == 0, res.stderr
     shown = tomllib.loads(res.stdout)

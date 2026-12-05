@@ -62,9 +62,7 @@ def git_env() -> dict[str, str]:
 
 
 async def git(repo: Path, *args: str, timeout: float = 60, nice: int = 0) -> CmdResult:
-    return await run_cmd(
-        ["git", "-C", str(repo), *args], env=git_env(), timeout=timeout, nice=nice
-    )
+    return await run_cmd(["git", "-C", str(repo), *args], env=git_env(), timeout=timeout, nice=nice)
 
 
 async def resolve_default_branch(repo: Path, remote: str, candidates: list[str]) -> str | None:
@@ -147,22 +145,30 @@ async def sync_repo(
 
     counts = await git(repo, "rev-list", "--left-right", "--count", f"HEAD...{tracking}")
     if not counts.ok:
-        return SyncResult(SYNC_ERROR, f"cannot compare with {tracking}: {counts.err[:200]}", default)
+        return SyncResult(
+            SYNC_ERROR, f"cannot compare with {tracking}: {counts.err[:200]}", default
+        )
     ahead, behind = (int(x) for x in counts.out.split())
     old = (await git(repo, "rev-parse", "HEAD")).out
     if ahead and behind:
         return SyncResult(
-            NEEDS_HUMAN_DIVERGED, f"{ahead} ahead, {behind} behind {tracking}", default,
-            old, ahead=ahead, behind=behind,
+            NEEDS_HUMAN_DIVERGED,
+            f"{ahead} ahead, {behind} behind {tracking}",
+            default,
+            old,
+            ahead=ahead,
+            behind=behind,
         )
     if ahead:
-        return SyncResult(AHEAD_LOCAL, f"{ahead} commit(s) ahead of {tracking}", default, old,
-                          ahead=ahead)
+        return SyncResult(
+            AHEAD_LOCAL, f"{ahead} commit(s) ahead of {tracking}", default, old, ahead=ahead
+        )
     if not behind:
         return SyncResult(UP_TO_DATE, tracking, default, old, old)
     if mode == "classify" or not sc.fast_forward_clean_main:
-        return SyncResult(BEHIND, f"{behind} commit(s) behind {tracking}", default, old,
-                          behind=behind)
+        return SyncResult(
+            BEHIND, f"{behind} commit(s) behind {tracking}", default, old, behind=behind
+        )
 
     common = await git(repo, "rev-parse", "--git-common-dir")
     lock_fd = None
@@ -173,7 +179,9 @@ async def sync_repo(
             return SyncResult(
                 LOCKED,
                 f"{sc.main_tree_lock_name} still held after {sc.main_tree_lock_wait_seconds:g}s",
-                default, old, behind=behind,
+                default,
+                old,
+                behind=behind,
             )
     try:
         merge = await git(repo, "merge", "--ff-only", "--quiet", tracking, timeout=120, nice=nice)
@@ -186,6 +194,6 @@ async def sync_repo(
         return SyncResult(SYNC_ERROR, f"ff-only merge failed: {merge.err[:200]}", default, old)
     new = (await git(repo, "rev-parse", "HEAD")).out
     trace(log, "fast_forwarded", repo=str(repo), old=old, new=new)
-    return SyncResult(FAST_FORWARDED, f"{tracking} {old[:7]} -> {new[:7]}", default, old, new,
-                      behind=behind)
-
+    return SyncResult(
+        FAST_FORWARDED, f"{tracking} {old[:7]} -> {new[:7]}", default, old, new, behind=behind
+    )

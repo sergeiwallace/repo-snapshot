@@ -40,7 +40,7 @@ def test_given_four_repos_in_four_states_when_run_then_only_clean_behind_repo_mo
 ):
     behind, dirty, div = four_repos(sandbox)
     before = {p: (tree_digest(p), git("rev-parse", "HEAD", cwd=p)) for p in (dirty, div)}
-    cfg = sandbox.load('[execution]\nmax_workers = 4\n')
+    cfg = sandbox.load("[execution]\nmax_workers = 4\n")
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -58,7 +58,10 @@ def test_given_four_repos_in_four_states_when_run_then_only_clean_behind_repo_mo
     assert summary.counts.exported == 4  # healthy exports completed for every repo
     snap = drive_snapshot(sandbox)
     assert sorted(p.name for p in (snap / "zips").iterdir()) == [
-        "behind.zip", "dirty.zip", "diverged.zip", "uptodate.zip"
+        "behind.zip",
+        "dirty.zip",
+        "diverged.zip",
+        "uptodate.zip",
     ]
     # the dirty repo's export is the committed remote ref, not its working bytes
     assert (snap / "repos" / "dirty" / "README.md").read_text() == "# dirty\n"
@@ -230,8 +233,22 @@ def test_given_completed_run_when_inspecting_state_then_last_run_json_has_the_co
 
     doc = json.loads((cfg.state_dir / "last-run.json").read_text())
     assert (cfg.state_dir / "last-run.json").stat().st_mode & 0o777 == 0o600
-    assert {"schema_version", "run_id", "started_at_utc", "finished_at_utc", "duration_seconds",
-            "snapshot_name", "remote_path", "dry_run", "exit_code", "log_path", "counts",
-            "totals", "archive", "warnings", "repos"} <= set(doc)
+    assert {
+        "schema_version",
+        "run_id",
+        "started_at_utc",
+        "finished_at_utc",
+        "duration_seconds",
+        "snapshot_name",
+        "remote_path",
+        "dry_run",
+        "exit_code",
+        "log_path",
+        "counts",
+        "totals",
+        "archive",
+        "warnings",
+        "repos",
+    } <= set(doc)
     assert doc["exit_code"] == summary.exit_code == 0
     assert doc["remote_path"] == f"gdrive:Projects/{summary.snapshot_name}"

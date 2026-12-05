@@ -48,17 +48,22 @@ class Rclone:
     def _tuning(self) -> list[str]:
         r = self.cfg.remote
         args = [
-            "--transfers", str(r.transfers), "--checkers", str(r.checkers),
-            "--tpslimit", f"{r.tpslimit:g}", "--retries", str(r.retries),
-            "--low-level-retries", str(r.low_level_retries),
+            "--transfers",
+            str(r.transfers),
+            "--checkers",
+            str(r.checkers),
+            "--tpslimit",
+            f"{r.tpslimit:g}",
+            "--retries",
+            str(r.retries),
+            "--low-level-retries",
+            str(r.low_level_retries),
         ]
         if r.bwlimit:
             args += ["--bwlimit", r.bwlimit]
         return args
 
-    def run(
-        self, *args: str, timeout: float = 300, input_bytes: bytes | None = None
-    ) -> CmdResult:
+    def run(self, *args: str, timeout: float = 300, input_bytes: bytes | None = None) -> CmdResult:
         trace(log, "rclone", cmd=args[0], argc=len(args))
         res = run_cmd_sync([self.binary, *args], timeout=timeout, input_bytes=input_bytes)
         if res.ok:
@@ -75,7 +80,8 @@ class Rclone:
         )
         raise RemoteError(
             f"rclone {args[0]} failed (exit {res.returncode}): {err}{hint}",
-            auth=auth, code=res.returncode,
+            auth=auth,
+            code=res.returncode,
         )
 
     # -- read-only ---------------------------------------------------------
@@ -93,8 +99,14 @@ class Rclone:
             return None
         return None if free is None else free / GIB
 
-    def lsf(self, sub: str, *, dirs_only: bool = False, files_only: bool = False,
-            recursive: bool = False) -> list[str]:
+    def lsf(
+        self,
+        sub: str,
+        *,
+        dirs_only: bool = False,
+        files_only: bool = False,
+        recursive: bool = False,
+    ) -> list[str]:
         args = ["lsf", self.path(sub)]
         if dirs_only:
             args.append("--dirs-only")
@@ -119,8 +131,13 @@ class Rclone:
 
     # -- mutating ----------------------------------------------------------
     def copy_up(self, local: Path, sub: str) -> None:
-        self.run("copy", str(local), self.path(sub), *self._tuning(),
-                 timeout=self.cfg.remote.upload_timeout_seconds)
+        self.run(
+            "copy",
+            str(local),
+            self.path(sub),
+            *self._tuning(),
+            timeout=self.cfg.remote.upload_timeout_seconds,
+        )
 
     def moveto(self, src_sub: str, dst_sub: str) -> None:
         self.run("moveto", self.path(src_sub), self.path(dst_sub))
@@ -210,7 +227,9 @@ def promote_and_archive(
     if ret.enabled:
         try:
             result.retention = apply_retention(
-                rc, r, ret,
+                rc,
+                r,
+                ret,
                 active_count=1,
                 active_bytes=total_bytes,
                 remote_free_gib=result.remote_free_gib,

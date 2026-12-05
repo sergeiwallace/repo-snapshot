@@ -7,6 +7,7 @@ read into a result, a log line or an exception message: ``gitleaks`` is run with
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -113,9 +114,21 @@ async def scan_staged_repo(
     report = report_dir / "report.json"
     try:
         res = await run_cmd(
-            [scanner_path, "detect", "--no-git", "--source", str(tree), "--redact",
-             "--no-banner", "--exit-code", "1", "--report-format", "json",
-             "--report-path", str(report)],
+            [
+                scanner_path,
+                "detect",
+                "--no-git",
+                "--source",
+                str(tree),
+                "--redact",
+                "--no-banner",
+                "--exit-code",
+                "1",
+                "--report-format",
+                "json",
+                "--report-path",
+                str(report),
+            ],
             timeout=cfg.timeout_seconds,
             nice=nice,
         )
@@ -131,14 +144,14 @@ async def scan_staged_repo(
         for item in raw:
             if isinstance(item, dict):
                 rel = str(item.get("File", "?"))
-                try:
+                with contextlib.suppress(ValueError):
                     rel = Path(rel).relative_to(tree).as_posix()
-                except ValueError:
-                    pass
                 findings.append(SecretFinding(rel, str(item.get("RuleID", "unknown")), "gitleaks"))
         if findings:
             return ScanResult(BLOCKED, sorted(set(findings), key=str))
-        why = "timed out" if res.timed_out else f"exit {res.returncode}: {Redactor()(res.err)[:200]}"
+        why = (
+            "timed out" if res.timed_out else f"exit {res.returncode}: {Redactor()(res.err)[:200]}"
+        )
         return ScanResult(ERROR, detail=f"{cfg.tool} failed ({why})")
     finally:
         shutil.rmtree(report_dir, ignore_errors=True)

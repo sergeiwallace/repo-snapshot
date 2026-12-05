@@ -51,7 +51,12 @@ def exclusion_patterns(cfg: SnapshotConfig, repo: str):
 def safe_relpath(name: str) -> str | None:
     """Normalise an archive member name; ``None`` if it is absolute or escapes the root."""
     norm = posixpath.normpath(name.replace("\\", "/"))
-    if norm in (".", "") or norm.startswith(("/", "../")) or norm == ".." or ":" in norm.split("/")[0]:
+    if (
+        norm in (".", "")
+        or norm.startswith(("/", "../"))
+        or norm == ".."
+        or ":" in norm.split("/")[0]
+    ):
         return None
     return norm
 
@@ -65,15 +70,19 @@ async def select_ref(repo: RepoCandidate, sync: SyncResult, cfg: SnapshotConfig)
     if policy == "head_only" or (policy == "remote_or_ahead_local" and sync.status == AHEAD_LOCAL):
         return "HEAD", head_label
     remote_ref = f"{remote}/{default}" if default else None
-    if remote_ref and (
-        await git(repo.path, "show-ref", "--verify", "--quiet", f"refs/remotes/{remote_ref}")
-    ).ok:
+    if (
+        remote_ref
+        and (
+            await git(repo.path, "show-ref", "--verify", "--quiet", f"refs/remotes/{remote_ref}")
+        ).ok
+    ):
         return f"refs/remotes/{remote_ref}", remote_ref
     if policy == "remote_only":
         raise ExportError(f"no remote-tracking ref for the default branch ({remote_ref})")
-    if default and (
-        await git(repo.path, "show-ref", "--verify", "--quiet", f"refs/heads/{default}")
-    ).ok:
+    if (
+        default
+        and (await git(repo.path, "show-ref", "--verify", "--quiet", f"refs/heads/{default}")).ok
+    ):
         return f"refs/heads/{default}", default
     return "HEAD", head_label
 
@@ -176,12 +185,18 @@ async def export_repo(
         work.mkdir(parents=True, exist_ok=True)
         tar_path = work / "export.tar"
         res = await git(
-            repo.path, "archive", "--format=tar", f"--output={tar_path}", sha,
-            timeout=cfg.export.timeout_seconds, nice=nice,
+            repo.path,
+            "archive",
+            "--format=tar",
+            f"--output={tar_path}",
+            sha,
+            timeout=cfg.export.timeout_seconds,
+            nice=nice,
         )
         if not res.ok:
-            raise ExportError("git archive timed out" if res.timed_out else
-                              f"git archive failed: {res.err[:200]}")
+            raise ExportError(
+                "git archive timed out" if res.timed_out else f"git archive failed: {res.err[:200]}"
+            )
         cancel = threading.Event()
         task = asyncio.ensure_future(
             asyncio.to_thread(
@@ -208,8 +223,9 @@ async def export_repo(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tree), str(dest))
         trace(log, "exported", repo=repo.name, files=files, excluded=excluded, sha=sha)
-        return ExportOutcome(EXPORTED, label, sha, date, subject, files, excluded, raw,
-                             zip_bytes, zip_sha)
+        return ExportOutcome(
+            EXPORTED, label, sha, date, subject, files, excluded, raw, zip_bytes, zip_sha
+        )
     except ExportError as exc:
         discard_repo_output(snap, repo.name)
         return ExportOutcome(FAILED, error=str(exc))

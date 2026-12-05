@@ -330,8 +330,13 @@ class LoggingConfig(_Model):
 class McpConfig(_Model):
     enabled: bool = True
     expose: list[
-        Literal["snapshot_run", "snapshot_sync", "snapshot_archive", "snapshot_status",
-                "snapshot_doctor"]
+        Literal[
+            "snapshot_run",
+            "snapshot_sync",
+            "snapshot_archive",
+            "snapshot_status",
+            "snapshot_doctor",
+        ]
     ] = Field(
         default_factory=lambda: [
             "snapshot_run",
@@ -414,7 +419,11 @@ def _read_toml(path: Path, layer: str) -> dict[str, Any]:
 
 
 def _merge(
-    base: dict[str, Any], top: Mapping[str, Any], layer: str, origins: dict[str, str], prefix: str = ""
+    base: dict[str, Any],
+    top: Mapping[str, Any],
+    layer: str,
+    origins: dict[str, str],
+    prefix: str = "",
 ) -> None:
     for key, value in top.items():
         dotted = f"{prefix}{key}"

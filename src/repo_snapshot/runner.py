@@ -37,7 +37,7 @@ from ._foundation import (
 )
 from .config import SnapshotConfig
 from .discovery import DiscoveryResult, RepoCandidate, discover_repos
-from .export import EXPORTED, FAILED, PLANNED, discard_repo_output, export_repo, plan_export
+from .export import EXPORTED, FAILED, discard_repo_output, export_repo, plan_export
 from .manifest import (
     ManifestInput,
     RepoResult,
@@ -296,10 +296,11 @@ async def _process_repo(
                     assert staging is not None
                     snap = staging / "snapshot"
                     scan = await scan_staged_repo(
-                        snap / "repos" / cand.name
-                        if cfg.export.emit_browsable_tree else None,
+                        snap / "repos" / cand.name if cfg.export.emit_browsable_tree else None,
                         snap / "zips" / f"{cand.name}.zip" if cfg.export.emit_zips else None,
-                        cfg.secret_scan, scanner_path=scanner, nice=nice,
+                        cfg.secret_scan,
+                        scanner_path=scanner,
+                        nice=nice,
                     )
                     result.secret_scan_status = scan.status
                     if scan.warning:
@@ -316,15 +317,17 @@ async def _process_repo(
                 elif outcome.status == FAILED:
                     log.warning("export_failed", error=outcome.error)
             except Exception as exc:  # worker boundary: never take down sibling repos
-                result.export_status = FAILED if result.export_status == "SKIPPED" else (
-                    result.export_status
+                result.export_status = (
+                    FAILED if result.export_status == "SKIPPED" else (result.export_status)
                 )
                 result.error = f"{type(exc).__name__}: {exc}"
                 log.error("worker_failed", error=result.error)
             finally:
                 result.duration_seconds = round(time.monotonic() - started, 2)
                 log.info(
-                    "repo_done", sync=result.sync_status, export=result.export_status,
+                    "repo_done",
+                    sync=result.sync_status,
+                    export=result.export_status,
                     seconds=result.duration_seconds,
                 )
     return result, warnings
@@ -374,8 +377,10 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
         summary.counts = compute_counts(summary.repos, discovery)
         t = totals(summary.repos)
         summary.totals = Totals(
-            files=t["files"], excluded_files=t["excluded_files"],
-            raw_bytes=t["raw_bytes"], zip_bytes=t["zip_bytes"],
+            files=t["files"],
+            excluded_files=t["excluded_files"],
+            raw_bytes=t["raw_bytes"],
+            zip_bytes=t["zip_bytes"],
         )
         if req.mode == "sync":
             return
@@ -401,12 +406,16 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
         snap = staging / "snapshot"
         include_tree = cfg.export.emit_browsable_tree
         mi = ManifestInput(
-            name, now, summary.repos,
+            name,
+            now,
+            summary.repos,
             [(e["name"], e["reason"]) for e in summary.excluded],
             list(summary.warnings),
         )
         (snap / cfg.retention.managed_marker).write_text(render_marker(name, now), "utf-8")
-        (snap / "MANIFEST.md").write_text(render_manifest_md(mi, include_tree=include_tree), "utf-8")
+        (snap / "MANIFEST.md").write_text(
+            render_manifest_md(mi, include_tree=include_tree), "utf-8"
+        )
         if cfg.export.emit_json_manifest:
             (snap / "manifest.json").write_text(
                 render_manifest_json(mi, include_tree=include_tree), "utf-8"
@@ -421,8 +430,14 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
         if cfg.export.emit_zips:
             expected += [f"zips/{r.name}.zip" for r in exported]
         promoted: PromoteResult = await asyncio.to_thread(
-            promote_and_archive, pre.rclone, cfg, snap, ts, when,
-            expected_files=expected, repo_count=len(exported),
+            promote_and_archive,
+            pre.rclone,
+            cfg,
+            snap,
+            ts,
+            when,
+            expected_files=expected,
+            repo_count=len(exported),
             total_bytes=totals(summary.repos, include_tree=include_tree)["total_bytes"],
             archive_previous=not req.skip_archive,
         )
@@ -450,8 +465,12 @@ def _plan_remote(cfg: SnapshotConfig, rc: Rclone, summary: RunSummary) -> None:
         current = [n for n in rc.lsf("", dirs_only=True) if pattern.match(n)]
         summary.archive.moved_to_archive = sorted(current)
         planned = apply_retention(
-            rc, cfg.remote, cfg.retention, active_count=1,
-            remote_free_gib=rc.free_gib(), dry_run=True,
+            rc,
+            cfg.remote,
+            cfg.retention,
+            active_count=1,
+            remote_free_gib=rc.free_gib(),
+            dry_run=True,
         )
         summary.archive.would_prune = planned.planned
         summary.archive.kept_in_archive = planned.kept
@@ -487,10 +506,17 @@ def _execute(cfg: SnapshotConfig, req: RunRequest, run_id: str, log_path: str | 
     summary.exit_code = exit_code_for(summary)
     c = summary.counts
     log.info(
-        "run_summary", exit_code=summary.exit_code, snapshot=summary.snapshot_name,
-        discovered=c.discovered, exported=c.exported, export_failed=c.export_failed,
-        secret_blocked=c.secret_blocked, needs_human=c.needs_human, sync_errors=c.sync_errors,
-        fatal=summary.fatal_error, warnings=len(summary.warnings),
+        "run_summary",
+        exit_code=summary.exit_code,
+        snapshot=summary.snapshot_name,
+        discovered=c.discovered,
+        exported=c.exported,
+        export_failed=c.export_failed,
+        secret_blocked=c.secret_blocked,
+        needs_human=c.needs_human,
+        sync_errors=c.sync_errors,
+        fatal=summary.fatal_error,
+        warnings=len(summary.warnings),
     )
     if not req.dry_run:
         try:
@@ -503,7 +529,7 @@ def _execute(cfg: SnapshotConfig, req: RunRequest, run_id: str, log_path: str | 
 def snapshot_run(
     cfg: SnapshotConfig, req: RunRequest, *, run_id: str = "", log_path: str | None = None
 ) -> RunSummary:
-    """Run sync + export + scan + upload + archive + retention (or the subset ``req.mode`` names)."""
+    """Run sync, export, scan, upload, archive and retention (or the subset ``req.mode`` names)."""
     return _execute(cfg, req, run_id or f"{utc_now():%Y%m%dT%H%M%SZ}-{os.getpid()}", log_path)
 
 
@@ -511,8 +537,10 @@ def snapshot_sync(
     cfg: SnapshotConfig, req: SyncRequest, *, run_id: str = "", log_path: str | None = None
 ) -> RunSummary:
     return snapshot_run(
-        cfg, RunRequest(repos=req.repos, dry_run=req.dry_run, mode="sync"),
-        run_id=run_id, log_path=log_path,
+        cfg,
+        RunRequest(repos=req.repos, dry_run=req.dry_run, mode="sync"),
+        run_id=run_id,
+        log_path=log_path,
     )
 
 
@@ -523,7 +551,9 @@ def snapshot_archive(
     started = utc_now()
     summary = RunSummary(
         run_id=run_id or f"{started:%Y%m%dT%H%M%SZ}-{os.getpid()}",
-        started_at_utc=_iso(started), dry_run=req.dry_run, log_path=log_path,
+        started_at_utc=_iso(started),
+        dry_run=req.dry_run,
+        log_path=log_path,
     )
     lock = FileLock(cfg.state_dir / "run.lock")
     try:
@@ -543,8 +573,12 @@ def snapshot_archive(
                 rc.moveto(n, f"{cfg.remote.archive_subpath}/{n}")
                 summary.archive.moved_to_archive.append(n)
         res: RetentionResult = apply_retention(
-            rc, cfg.remote, cfg.retention, active_count=1 if current else 0,
-            remote_free_gib=rc.free_gib(), dry_run=req.dry_run,
+            rc,
+            cfg.remote,
+            cfg.retention,
+            active_count=1 if current else 0,
+            remote_free_gib=rc.free_gib(),
+            dry_run=req.dry_run,
         )
         summary.archive.pruned_from_archive = res.pruned
         summary.archive.would_prune = res.planned if req.dry_run else []
@@ -621,14 +655,20 @@ def snapshot_doctor(cfg: SnapshotConfig, req: DoctorRequest | None = None) -> Do
             else:
                 low = free < cfg.retention.min_remote_free_gib
                 checks.append(
-                    Check(name="remote_space", status="warn" if low else "ok",
-                          detail=f"{free:.1f} GiB free")
+                    Check(
+                        name="remote_space",
+                        status="warn" if low else "ok",
+                        detail=f"{free:.1f} GiB free",
+                    )
                 )
         except RunFatal as exc:
             checks.append(Check(name="remote", status="fail", detail=str(exc)))
     checks.append(
-        Check(name="rclone_client_id", status="warn",
-              detail="not checked: rclone credentials are never read by this tool")
+        Check(
+            name="rclone_client_id",
+            status="warn",
+            detail="not checked: rclone credentials are never read by this tool",
+        )
     )
     try:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
