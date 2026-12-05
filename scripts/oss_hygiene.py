@@ -43,6 +43,12 @@ PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
+# The one public place the owner handle belongs: this project's own GitHub URLs.
+PUBLIC_REPO_URL = re.compile(
+    r"https://github\.com/" + "serg" + "eiwallace/repo-snapshot(?:/[\\w./-]*)?"
+)
+
+
 def tracked_files(root: Path) -> list[Path]:
     res = subprocess.run(
         ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -65,7 +71,7 @@ def scan(root: Path) -> list[str]:
         rel = path.relative_to(root).as_posix()
         for label, pat in PATTERNS.items():
             for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-                if pat.search(line):
+                if pat.search(PUBLIC_REPO_URL.sub("", line)):
                     findings.append(f"{rel}:{n}: {label}")
     return findings
 

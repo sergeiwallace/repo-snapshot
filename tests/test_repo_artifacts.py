@@ -46,6 +46,7 @@ def test_given_this_repository_when_hygiene_runs_then_zero_findings():
         ("internal tracker id", "bug " + "D" + "ED-7x\n"),
         ("private host or session name", "runs on " + "fw" + "-lnx only\n"),
         ("private host or session name", "session " + "aih" + "-fw-someone\n"),
+        ("private host or session name", "thanks " + "serg" + "ei\n"),
         ("personal path", "cp x /home/" + "alice/projects/y\n"),
         ("personal path", "cp x /Users/" + "bob/Documents\n"),
     ],
@@ -70,6 +71,13 @@ def test_given_synthetic_placeholders_when_hygiene_runs_then_it_passes(tmp_path)
         + "example/x, "
         + "owner example, TOKEN-1 and AIHX\n",
     )
+
+    assert hygiene(repo).returncode == 0
+
+
+def test_given_the_projects_own_github_url_when_hygiene_runs_then_it_passes(tmp_path):
+    url = "https://github.com/" + "serg" + "eiwallace/repo-snapshot/issues"
+    repo = tiny_repo(tmp_path, "ok.md", f'Issues = "{url}"\n')
 
     assert hygiene(repo).returncode == 0
 
