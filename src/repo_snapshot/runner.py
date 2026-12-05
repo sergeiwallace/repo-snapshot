@@ -301,6 +301,7 @@ async def _process_repo(
                         cfg.secret_scan,
                         scanner_path=scanner,
                         nice=nice,
+                        repo=cand.name,
                     )
                     result.secret_scan_status = scan.status
                     if scan.warning:

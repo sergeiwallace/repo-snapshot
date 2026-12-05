@@ -19,6 +19,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ._foundation import ConfigError, xdg_config_home, xdg_state_home
+from .gitleaks_builtin_rules import BUILTIN_RULE_IDS, GITLEAKS_BUILTIN_VERSION
 
 SCHEMA_VERSION = 1
 DEFAULT_STATE_DIR = "~/.local/state/repo-snapshot"
@@ -195,12 +196,32 @@ class ExportConfig(_Model):
         return v
 
 
+class AllowedFingerprint(_Model):
+    fingerprint: str = Field(
+        pattern=r"^[^\s:*?\[\]]+:[^\s/*?\[\]][^\s*?\[\]]*:[^\s:*?\[\]]+:[1-9][0-9]*$"
+    )
+    reason: str = Field(min_length=5)
+
+
 class SecretScanConfig(_Model):
     enabled: bool = True
     required: bool = True
     tool: str = "gitleaks"
     on_finding: Literal["fail_repo", "fail_run"] = "fail_repo"
     timeout_seconds: float = Field(default=120, gt=0)
+    skip_custom_rules: list[str] = Field(default_factory=list)
+    allow_fingerprints: list[AllowedFingerprint] = Field(default_factory=list)
+
+    @field_validator("skip_custom_rules")
+    @classmethod
+    def _skip_is_not_builtin(cls, v: list[str]) -> list[str]:
+        builtin = sorted(set(v) & BUILTIN_RULE_IDS)
+        if builtin:
+            raise ValueError(
+                f"{builtin} are gitleaks {GITLEAKS_BUILTIN_VERSION} built-in rule ids; "
+                "only a repo's own custom rule ids may be skipped"
+            )
+        return v
 
 
 class RemoteConfig(_Model):
