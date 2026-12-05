@@ -1,0 +1,5 @@
+repo-snapshot
+Copyright (c) 2026 repo-snapshot contributors. Licensed under the MIT License.
+
+repo-snapshot shells out to these independent tools and does not bundle them:
+git (GPLv2), rclone (MIT), gitleaks (MIT).
