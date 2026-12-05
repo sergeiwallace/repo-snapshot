@@ -116,3 +116,150 @@ def test_given_gitleaks_missing_and_not_required_when_run_then_filename_guard_st
     assert by == {"clean": "EXPORTED", "leaky": "BLOCKED_SECRET"}
     assert any("gitleaks not found" in w for w in summary.warnings)
     assert summary.exit_code == 10
+
+
+PRIVACY = "FAKE_PRIVACY_ABCDEFGH12"
+OWN_RULE = "[[rules]]\nid = \"fake-privacy\"\nregex = '''FAKE_PRIVACY'''\n"
+
+
+def allow(fingerprint, reason="reviewed fixture"):
+    return (
+        f'[[secret_scan.allow_fingerprints]]\nfingerprint = "{fingerprint}"\nreason = "{reason}"\n'
+    )
+
+
+def test_given_reviewed_fingerprint_when_scanned_then_repo_uploads_and_run_says_so(sandbox):
+    sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
+    cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "EXPORTED"
+    assert summary.exit_code == 0
+    assert any("1 finding(s) allowed by fingerprint" in w for w in summary.warnings)
+    assert LEAK not in all_text(sandbox).replace(f"key = {LEAK}", "")
+
+
+def test_given_fingerprint_for_other_line_when_scanned_then_new_hit_in_same_file_still_blocks(
+    sandbox,
+):
+    sandbox.make_repo("leaky", {"notes.txt": f"ok\nkey = {LEAK}\n"})
+    cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+    assert "notes.txt:2" in (summary.repos[0].error or "")
+
+
+def test_given_fingerprint_for_other_repo_when_scanned_then_it_does_not_apply(sandbox):
+    sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
+    cfg = sandbox.load(allow("elsewhere:notes.txt:fake-leak:1"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+
+
+def test_given_custom_privacy_rule_listed_and_defined_by_repo_when_scanned_then_skipped(sandbox):
+    sandbox.make_repo("mine", {".gitleaks.toml": OWN_RULE, "doc.md": f"path {PRIVACY}\n"})
+    cfg = sandbox.load('[secret_scan]\nskip_custom_rules = ["fake-privacy"]\n')
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "EXPORTED"
+    assert any("1 skipped as custom privacy rules" in w for w in summary.warnings)
+
+
+def test_given_rule_listed_but_not_defined_by_the_repo_when_scanned_then_it_still_blocks(sandbox):
+    sandbox.make_repo("mine", {"doc.md": f"path {PRIVACY}\n"})
+    cfg = sandbox.load('[secret_scan]\nskip_custom_rules = ["fake-privacy"]\n')
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+
+
+def test_given_builtin_rule_in_skip_list_when_scanned_then_it_still_blocks(sandbox):
+    sandbox.make_repo("mine", {".gitleaks.toml": OWN_RULE, "notes.txt": f"key = {LEAK}\n"})
+    cfg = sandbox.load('[secret_scan]\nskip_custom_rules = ["fake-privacy"]\n')
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+    assert "fake-leak" in (summary.repos[0].error or "")
+
+
+def test_given_fingerprint_without_reason_or_bad_shape_when_loading_then_config_is_refused(
+    sandbox,
+):
+    import pytest
+
+    from repo_snapshot._foundation import ConfigError
+
+    for bad in (
+        '[[secret_scan.allow_fingerprints]]\nfingerprint = "leaky:notes.txt:fake-leak:1"\n',
+        allow("notes.txt:fake-leak"),
+        allow("repo:tests/*:fake-leak:1"),
+        allow("leaky:notes.txt:fake-leak:0"),
+        allow("leaky:/abs/notes.txt:fake-leak:1"),
+    ):
+        with pytest.raises(ConfigError):
+            sandbox.load(bad)
+
+
+GENERIC = "FAKE_GENERIC_ABCDEFGH12"
+REDEFINED_BUILTIN = "[[rules]]\nid = \"generic-api-key\"\nregex = '''FAKE_GENERIC'''\n"
+
+
+def test_given_builtin_rule_id_in_skip_list_when_loading_then_config_is_refused_naming_version(
+    sandbox,
+):
+    import pytest
+
+    from repo_snapshot._foundation import ConfigError
+
+    with pytest.raises(ConfigError) as err:
+        sandbox.load('[secret_scan]\nskip_custom_rules = ["generic-api-key"]\n')
+
+    assert "generic-api-key" in str(err.value)
+    assert "8.30.1" in str(err.value)
+
+
+def test_given_repo_redefines_builtin_id_and_skip_names_it_when_scanned_then_it_still_blocks(
+    sandbox,
+):
+    import asyncio
+
+    from repo_snapshot.config import SecretScanConfig
+    from repo_snapshot.secrets import BLOCKED, scan_staged_repo
+
+    tree = sandbox.make_repo(
+        "mine", {".gitleaks.toml": REDEFINED_BUILTIN, "doc.md": f"k {GENERIC}\n"}
+    )
+    cfg = SecretScanConfig.model_construct(
+        enabled=True,
+        tool="gitleaks",
+        timeout_seconds=30,
+        skip_custom_rules=["generic-api-key"],
+        allow_fingerprints=[],
+    )
+
+    result = asyncio.run(
+        scan_staged_repo(tree, None, cfg, scanner_path=str(sandbox.bin / "gitleaks"), repo="mine")
+    )
+
+    assert result.status == BLOCKED
+    assert result.findings[0].rule == "generic-api-key"
+
+
+def test_given_finding_without_line_when_fingerprint_names_line_1_then_it_still_blocks(
+    sandbox, monkeypatch
+):
+    monkeypatch.setenv("FAKE_GITLEAKS_NO_LINE", "1")
+    sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
+    cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"

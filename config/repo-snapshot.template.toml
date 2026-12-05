@@ -93,6 +93,16 @@ tool = "gitleaks"
 on_finding = "fail_repo"
 # Per-repo scan timeout in seconds.
 timeout_seconds = 120
+# Rule ids from a repo's own .gitleaks.toml that the scan may ignore (privacy rules only). Gitleaks
+# built-in rules (ids vendored from gitleaks 8.30.1; a built-in id here is refused at load, even if
+# the repo redefines it) and any rule the repo's config does not define always block.
+skip_custom_rules = []
+# Reviewed findings, one table each, with a reason. The fingerprint is <repo>:<file>:<rule>:<line>
+# as printed in a blocked repo's error; the file is repo-relative, the line is 1 or more, no globs,
+# and a new hit in the same file still blocks.
+# [[secret_scan.allow_fingerprints]]
+# fingerprint = "myrepo:tests/fixtures/token.json:generic-api-key:12"
+# reason = "synthetic token in a test fixture, reviewed with gitleaks --redact"
 
 [remote]
 # Transport backend (v1 supports "rclone").
