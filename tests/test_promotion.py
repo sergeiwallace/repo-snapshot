@@ -178,3 +178,48 @@ def test_given_incomplete_local_tree_when_promoting_then_nothing_on_the_drive_ch
 
     assert {"copy", "moveto", "sync"}.isdisjoint(c[0] for c in sandbox.rclone_calls())
     assert (sandbox.projects_drive / PREVIOUS / "zips" / "r.zip").is_file()
+
+
+def test_given_a_repo_left_the_snapshot_when_next_run_then_its_subtree_is_purged_before_the_sync(
+    sandbox,
+):
+    sandbox.make_repo("r")
+    sandbox.make_repo("gone")
+    first_run_then_age_it(sandbox)
+    (sandbox.projects / "gone").rename(sandbox.root / "moved-away")
+
+    summary = snapshot_run(sandbox.load(), RunRequest())
+
+    assert summary.exit_code == 0, summary.fatal_error
+    live = sandbox.projects_drive / summary.snapshot_name
+    assert not (live / "repos" / "gone").exists() and not (live / "zips" / "gone.zip").exists()
+    assert (live / "repos" / "r").is_dir() and (live / "zips" / "r.zip").is_file()
+    order = [c[0] for c in sandbox.rclone_calls() if c[0] in {"purge", "sync"}]
+    assert order == ["purge", "sync"]
+    purged = sandbox.calls_of("purge")
+    assert len(purged) == 1 and purged[0][1].endswith(f"{summary.snapshot_name}/repos/gone")
+
+
+def test_given_the_service_manager_terminates_the_run_then_the_kill_is_recorded(
+    sandbox, monkeypatch
+):
+    import json
+    import os
+    import signal
+
+    from repo_snapshot import runner
+
+    sandbox.make_repo("r")
+
+    async def killed(*_args):
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runner, "_run_async", killed)
+    cfg = sandbox.load()
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.exit_code != 0
+    assert "terminated by signal SIGTERM" in (summary.fatal_error or "")
+    recorded = json.loads((cfg.state_dir / "last-run.json").read_text("utf-8"))
+    assert recorded["run_id"] == summary.run_id
