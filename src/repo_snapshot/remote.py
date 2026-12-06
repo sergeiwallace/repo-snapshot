@@ -325,8 +325,27 @@ def _rename_previous(
     rc.moveto(base, final)
 
 
+def _purge_absent_subtrees(rc: Rclone, snapshot_dir: Path, final: str) -> None:
+    """Purge each remote folder, one level or two below ``final``, that the local tree lacks.
+
+    ``rclone sync`` removes extra files one object at a time. On Google Drive that ran at
+    about 1.6 objects a second, so a repo that left the snapshot (thousands of objects)
+    outlasted the run's time limit. A folder purge is one call per folder.
+    """
+    local_top = {p.name for p in snapshot_dir.iterdir() if p.is_dir()}
+    for top in rc.lsf(final, dirs_only=True):
+        if top not in local_top:
+            rc.purge(f"{final}/{top}")
+            continue
+        local_children = {p.name for p in (snapshot_dir / top).iterdir() if p.is_dir()}
+        for child in rc.lsf(f"{final}/{top}", dirs_only=True):
+            if child not in local_children:
+                rc.purge(f"{final}/{top}/{child}")
+
+
 def _sync_into_place(rc: Rclone, snapshot_dir: Path, final: str, required: set[str]) -> None:
     try:
+        _purge_absent_subtrees(rc, snapshot_dir, final)
         rc.sync_up(snapshot_dir, final, protect=[f"/{SYNC_MARKER}"])
         _require_present(rc, final, required, "remote verification after sync")
         if SYNC_MARKER in rc.lsf(final, files_only=True):

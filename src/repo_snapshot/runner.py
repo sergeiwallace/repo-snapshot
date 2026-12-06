@@ -10,8 +10,11 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -484,6 +487,30 @@ def _plan_remote(cfg: SnapshotConfig, rc: Rclone, summary: RunSummary) -> None:
         summary.warnings.append(f"remote plan unavailable: {exc}")
 
 
+@contextmanager
+def _sigterm_as_fatal() -> Iterator[None]:
+    """Turn SIGTERM (a service manager's start or stop timeout) into ``RunFatal``.
+
+    The run then reaches its normal ending: the summary is logged and ``last-run.json``
+    records the kill, instead of the previous run's record standing as the latest.
+    """
+
+    def _raise(signum: int, _frame: object) -> None:
+        raise RunFatal(
+            f"terminated by signal {signal.Signals(signum).name} before the run finished"
+        )
+
+    try:
+        previous = signal.signal(signal.SIGTERM, _raise)
+    except ValueError:  # not the main thread, so no handler can be installed
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _execute(cfg: SnapshotConfig, req: RunRequest, run_id: str, log_path: str | None) -> RunSummary:
     started = utc_now()
     summary = RunSummary(
@@ -497,7 +524,8 @@ def _execute(cfg: SnapshotConfig, req: RunRequest, run_id: str, log_path: str | 
                 f"another repo-snapshot run holds {cfg.state_dir / 'run.lock'} "
                 f"(waited {cfg.execution.lock_wait_seconds:g}s)"
             )
-        asyncio.run(_run_async(cfg, req, summary))
+        with _sigterm_as_fatal():
+            asyncio.run(_run_async(cfg, req, summary))
     except RunFatal as exc:
         summary.fatal_error = Redactor()(str(exc))
         log.error("run_fatal", error=summary.fatal_error, auth=getattr(exc, "auth", False))

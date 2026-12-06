@@ -28,15 +28,19 @@ with few changes uploads few files:
    archived because each zip holds the repo's full content;
 2. the previous folder gets a `.sync-incomplete` flag, then is renamed to the new dated name in
    one Drive operation;
-3. the staged tree is synced into it with `rclone sync --checksum`, so an unchanged repo's zip
+3. each folder, at the top level or one level down (such as `repos/<name>`), that the staged tree
+   no longer has (a repo that left the snapshot) is purged with one Drive call, because `rclone sync` deletes one object at a
+   time and thousands of them outlast a run's time limit;
+4. the staged tree is synced into it with `rclone sync --checksum`, so an unchanged repo's zip
    (byte-identical from day to day) is not sent again;
-4. the flag is removed once every expected file is present.
+5. the flag is removed once every expected file is present.
 
 If the copy or its read-back fails, the run stops with the previous snapshot untouched. If the
 sync fails after the rename, the run exits non-zero and the folder keeps its `.sync-incomplete`
 flag. The next run renames it again and finishes the sync into the same folder. It never
 deletes it, and never archives it a second time. Until then `LATEST_SNAPSHOT.md` still names the
-previous snapshot. `--skip-archive` keeps the old behaviour: a full upload to a new folder, with
+previous snapshot. A SIGTERM (a service manager's timeout) ends the run the same way, with
+the kill recorded in `last-run.json`. `--skip-archive` keeps the old behaviour: a full upload to a new folder, with
 the previous one left in place.
 
 It works with no AI client at all. The same operations are also an MCP server and a portable
