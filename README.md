@@ -51,8 +51,8 @@ skill for Claude Code, Codex and Antigravity.
 Python 3.11+, `git`, [`rclone`](https://rclone.org) with a configured remote (credentials stay in
 rclone), and [`gitleaks`](https://github.com/gitleaks/gitleaks) (required by default; set
 `secret_scan.required = false` to fall back to the filename guard only). A blocked repo's error
-lists each finding as `rule in file:line`; after reviewing it with `gitleaks --redact`, list it under
-`[[secret_scan.allow_fingerprints]]` as `<repo>:<file>:<rule>:<line>` with a reason, or skip a rule
+lists each finding as `rule in file:line (line hash H)`; after reviewing it with `gitleaks --redact`, list it under
+`[[secret_scan.allow_fingerprints]]` as `<repo>:<file>:<rule>:<H>` with a reason (H is a truncated SHA-256 of the flagged line, so the allowance follows the line when edits above it move it, and lapses when the line changes), or skip a rule
 from that repo's own `.gitleaks.toml` with a `[[secret_scan.skip_custom_rules]]` table (`repo`, `rules`, `reason`). Built-in rules always block: a built-in id (gitleaks 8.30.1 list) in the skip list is refused at load, even if the repo redefines it.
 
 ## Install

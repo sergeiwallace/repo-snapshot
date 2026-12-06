@@ -198,7 +198,7 @@ class ExportConfig(_Model):
 
 class AllowedFingerprint(_Model):
     fingerprint: str = Field(
-        pattern=r"^[^\s:*?\[\]]+:[^\s/*?\[\]][^\s*?\[\]]*:[^\s:*?\[\]]+:[1-9][0-9]*$"
+        pattern=r"^[^\s:*?\[\]]+:[^\s/*?\[\]][^\s*?\[\]]*:[^\s:*?\[\]]+:[0-9a-f]{12}$"
     )
     reason: str = Field(min_length=5)
 

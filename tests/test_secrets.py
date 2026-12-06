@@ -122,6 +122,12 @@ PRIVACY = "FAKE_PRIVACY_ABCDEFGH12"
 OWN_RULE = "[[rules]]\nid = \"fake-privacy\"\nregex = '''FAKE_PRIVACY'''\n"
 
 
+def line_hash(text):
+    from repo_snapshot.secrets import line_hash as real
+
+    return real(text)
+
+
 def allow(fingerprint, reason="reviewed fixture"):
     return (
         f'[[secret_scan.allow_fingerprints]]\nfingerprint = "{fingerprint}"\nreason = "{reason}"\n'
@@ -138,7 +144,7 @@ def skip(repo, *rules, reason="privacy rules of the repo, reviewed"):
 
 def test_given_reviewed_fingerprint_when_scanned_then_repo_uploads_and_run_says_so(sandbox):
     sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
-    cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
+    cfg = sandbox.load(allow(f"leaky:notes.txt:fake-leak:{line_hash(f'key = {LEAK}')}"))
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -152,7 +158,7 @@ def test_given_fingerprint_for_other_line_when_scanned_then_new_hit_in_same_file
     sandbox,
 ):
     sandbox.make_repo("leaky", {"notes.txt": f"ok\nkey = {LEAK}\n"})
-    cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
+    cfg = sandbox.load(allow(f"leaky:notes.txt:fake-leak:{line_hash('ok')}"))
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -160,9 +166,37 @@ def test_given_fingerprint_for_other_line_when_scanned_then_new_hit_in_same_file
     assert "notes.txt:2" in (summary.repos[0].error or "")
 
 
+def test_given_allowed_line_moves_down_the_file_when_scanned_then_it_is_still_allowed(sandbox):
+    sandbox.make_repo("leaky", {"notes.txt": f"one\ntwo\nthree\nkey = {LEAK}\n"})
+    cfg = sandbox.load(allow(f"leaky:notes.txt:fake-leak:{line_hash(f'key = {LEAK}')}"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "EXPORTED"
+    assert any("1 finding(s) allowed by fingerprint" in w for w in summary.warnings)
+
+
+def test_given_allowed_line_text_changes_when_scanned_then_it_blocks_again(sandbox):
+    sandbox.make_repo("leaky", {"notes.txt": f"key2 = {LEAK}\n"})
+    cfg = sandbox.load(allow(f"leaky:notes.txt:fake-leak:{line_hash(f'key = {LEAK}')}"))
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+
+
+def test_given_blocked_repo_when_scanned_then_the_error_names_the_line_hash_to_allow(sandbox):
+    sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
+
+    summary = snapshot_run(sandbox.load(), RunRequest())
+
+    assert summary.repos[0].export_status == "BLOCKED_SECRET"
+    assert line_hash(f"key = {LEAK}") in (summary.repos[0].error or "")
+
+
 def test_given_fingerprint_for_other_repo_when_scanned_then_it_does_not_apply(sandbox):
     sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
-    cfg = sandbox.load(allow("elsewhere:notes.txt:fake-leak:1"))
+    cfg = sandbox.load(allow(f"elsewhere:notes.txt:fake-leak:{line_hash(f'key = {LEAK}')}"))
 
     summary = snapshot_run(cfg, RunRequest())
 
@@ -198,6 +232,9 @@ def test_given_builtin_rule_in_skip_list_when_scanned_then_it_still_blocks(sandb
     assert "fake-leak" in (summary.repos[0].error or "")
 
 
+HASH = "0123456789ab"
+
+
 def test_given_fingerprint_without_reason_or_bad_shape_when_loading_then_config_is_refused(
     sandbox,
 ):
@@ -206,11 +243,14 @@ def test_given_fingerprint_without_reason_or_bad_shape_when_loading_then_config_
     from repo_snapshot._foundation import ConfigError
 
     for bad in (
-        '[[secret_scan.allow_fingerprints]]\nfingerprint = "leaky:notes.txt:fake-leak:1"\n',
-        allow("notes.txt:fake-leak"),
-        allow("repo:tests/*:fake-leak:1"),
-        allow("leaky:notes.txt:fake-leak:0"),
-        allow("leaky:/abs/notes.txt:fake-leak:1"),
+        f'[[secret_scan.allow_fingerprints]]\nfingerprint = "leaky:notes.txt:fake-leak:{HASH}"\n',
+        allow(f"notes.txt:fake-leak:{HASH}"),
+        allow(f"repo:tests/*:fake-leak:{HASH}"),
+        allow("leaky:notes.txt:fake-leak:1"),
+        allow("leaky:notes.txt:fake-leak:12"),
+        allow(f"leaky:notes.txt:fake-leak:{HASH.upper()}"),
+        allow(f"leaky:notes.txt:fake-leak:{HASH}ab"),
+        allow(f"leaky:/abs/notes.txt:fake-leak:{HASH}"),
     ):
         with pytest.raises(ConfigError):
             sandbox.load(bad)
@@ -263,12 +303,12 @@ def test_given_repo_redefines_builtin_id_and_skip_names_it_when_scanned_then_it_
     assert result.findings[0].rule == "generic-api-key"
 
 
-def test_given_finding_without_line_when_fingerprint_names_line_1_then_it_still_blocks(
+def test_given_finding_without_line_when_fingerprint_matches_the_file_then_it_still_blocks(
     sandbox, monkeypatch
 ):
     monkeypatch.setenv("FAKE_GITLEAKS_NO_LINE", "1")
     sandbox.make_repo("leaky", {"notes.txt": f"key = {LEAK}\n"})
-    cfg = sandbox.load(allow("leaky:notes.txt:fake-leak:1"))
+    cfg = sandbox.load(allow(f"leaky:notes.txt:fake-leak:{line_hash(f'key = {LEAK}')}"))
 
     summary = snapshot_run(cfg, RunRequest())
 

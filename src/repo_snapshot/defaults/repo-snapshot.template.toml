@@ -102,11 +102,12 @@ timeout_seconds = 120
 # repo = "myrepo"
 # rules = ["myrepo-absolute-home-path"]
 # reason = "the repo's own public-export privacy rule; the snapshot destination is private"
-# Reviewed findings, one table each, with a reason. The fingerprint is <repo>:<file>:<rule>:<line>
-# as printed in a blocked repo's error; the file is repo-relative, the line is 1 or more, no globs,
-# and a new hit in the same file still blocks.
+# Reviewed findings, one table each, with a reason. The fingerprint is <repo>:<file>:<rule>:<line hash>,
+# the hash being the 12 hex digits a blocked repo's error prints as "line hash" (SHA-256 of the
+# flagged line, ends trimmed). The file is repo-relative, no globs. The allowance follows the line
+# when it moves; a changed line, or a new hit in the same file, still blocks.
 # [[secret_scan.allow_fingerprints]]
-# fingerprint = "myrepo:tests/fixtures/token.json:generic-api-key:12"
+# fingerprint = "myrepo:tests/fixtures/token.json:generic-api-key:0123456789ab"
 # reason = "synthetic token in a test fixture, reviewed with gitleaks --redact"
 
 [remote]

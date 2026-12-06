@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -47,10 +48,33 @@ class SecretFinding:
     rule: str
     layer: str  # "filename" or "gitleaks"
     line: int = 0
+    line_hash: str = ""
 
     def __str__(self) -> str:
         where = f"{self.file}:{self.line}" if self.line else self.file
-        return f"{self.layer}:{self.rule} in {where}"
+        hashed = f" (line hash {self.line_hash})" if self.line_hash else ""
+        return f"{self.layer}:{self.rule} in {where}{hashed}"
+
+
+def line_hash(text: str) -> str:
+    """The 12-hex key an allowed fingerprint ends in: the flagged line's text, ends trimmed.
+
+    A hash survives edits elsewhere in the file, where a line number did not. It is a
+    truncated SHA-256 of the line, so a real credential's line is not recoverable from it.
+    """
+    return hashlib.sha256(text.strip().encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _flagged_line_hash(tree: Path, rel: str, line: int, cache: dict[str, list[str]]) -> str:
+    if not line:
+        return ""
+    if rel not in cache:
+        try:
+            cache[rel] = (tree / rel).read_text("utf-8", errors="replace").split("\n")
+        except OSError:
+            cache[rel] = []
+    lines = cache[rel]
+    return line_hash(lines[line - 1]) if line <= len(lines) else ""
 
 
 @dataclass
@@ -110,7 +134,7 @@ async def scan_staged_repo(
 ) -> ScanResult:
     """Scan one repo's staged output; call before anything is uploaded.
 
-    A finding is dropped only when its fingerprint ``<repo>:<file>:<rule>:<line>`` is listed in
+    A finding is dropped only when its fingerprint ``<repo>:<file>:<rule>:<line hash>`` is listed in
     ``cfg.allow_fingerprints``, or its rule is skipped for this repo in ``cfg.skip_custom_rules``
     and is defined by the repo's own gitleaks config. Every other finding, a built-in rule above
     all, still blocks.
@@ -170,6 +194,7 @@ async def scan_staged_repo(
         listed = {r for s in cfg.skip_custom_rules if s.repo == repo for r in s.rules}
         skippable = (listed & _custom_rule_ids(tree)) - BUILTIN_RULE_IDS
         n_allowed = n_skipped = 0
+        file_lines: dict[str, list[str]] = {}
         for item in raw:
             if not isinstance(item, dict):
                 continue
@@ -179,12 +204,13 @@ async def scan_staged_repo(
             rule = str(item.get("RuleID", "unknown"))
             raw_line = item.get("StartLine", 0)
             line = raw_line if isinstance(raw_line, int) and raw_line >= 1 else 0
-            if line and f"{repo}:{rel}:{rule}:{line}" in allowed:
+            digest = _flagged_line_hash(tree, rel, line, file_lines)
+            if digest and f"{repo}:{rel}:{rule}:{digest}" in allowed:
                 n_allowed += 1
             elif rule in skippable:
                 n_skipped += 1
             else:
-                findings.append(SecretFinding(rel, rule, "gitleaks", line))
+                findings.append(SecretFinding(rel, rule, "gitleaks", line, digest))
         if findings:
             return ScanResult(BLOCKED, sorted(set(findings), key=str))
         if raw:
