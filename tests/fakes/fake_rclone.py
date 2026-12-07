@@ -28,9 +28,10 @@ VALUE_FLAGS = {
     "--low-level-retries",
     "--bwlimit",
     "--timeout",
+    "--stats",
 }
 LIST_FLAGS = {"--include", "--exclude"}
-BOOL_FLAGS = {"--json", "--dirs-only", "--files-only", "-R", "--recursive", "--checksum"}
+BOOL_FLAGS = {"--json", "--dirs-only", "--files-only", "-R", "--recursive", "--checksum", "-v", "--stats-one-line"}
 
 
 def _wanted(rel: str, includes: list[str], excludes: list[str]) -> bool:

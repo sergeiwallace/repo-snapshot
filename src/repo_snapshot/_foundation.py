@@ -625,8 +625,12 @@ def run_cmd_sync(
         )
     except FileNotFoundError as exc:
         return CmdResult(argv, 127, b"", f"cannot execute {argv[0]}: {exc}".encode())
-    except subprocess.TimeoutExpired:
-        return CmdResult(argv, 124, b"", f"timed out after {timeout}s".encode(), timed_out=True)
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stderr if isinstance(exc.stderr, bytes) else b""
+        msg = f"timed out after {timeout}s".encode()
+        if partial:
+            msg += b"; last output: " + partial[-400:]
+        return CmdResult(argv, 124, b"", msg, timed_out=True)
     return CmdResult(argv, cp.returncode, cp.stdout, cp.stderr)
 
 
