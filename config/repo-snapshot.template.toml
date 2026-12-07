@@ -107,7 +107,7 @@ timeout_seconds = 120
 # flagged line, ends trimmed). The file is repo-relative, no globs. The allowance follows the line
 # when it moves; a changed line, or a new hit in the same file, still blocks.
 # [[secret_scan.allow_fingerprints]]
-# fingerprint = "myrepo:tests/fixtures/token.json:generic-api-key:0123456789ab"
+# fingerprint = "myrepo:tests/fixtures/sample.json:generic-api-key:<12 hex digits from the error>"
 # reason = "synthetic token in a test fixture, reviewed with gitleaks --redact"
 
 [remote]
