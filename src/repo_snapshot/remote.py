@@ -59,6 +59,10 @@ class Rclone:
             str(r.retries),
             "--low-level-retries",
             str(r.low_level_retries),
+            "-v",
+            "--stats",
+            "10m",
+            "--stats-one-line",
         ]
         if r.bwlimit:
             args += ["--bwlimit", r.bwlimit]
@@ -69,7 +73,9 @@ class Rclone:
         res = run_cmd_sync([self.binary, *args], timeout=timeout, input_bytes=input_bytes)
         if res.ok:
             return res
-        err = self._redact(res.err)[:400]
+        err = self._redact(res.err)
+        if len(err) > 400:
+            err = f"{err[:120]} ... {err[-280:]}"
         if res.returncode == 127:
             raise RemoteError(f"rclone is not installed or not executable: {err}", code=127)
         auth = bool(_AUTH.search(res.err))
