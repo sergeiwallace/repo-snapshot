@@ -1,4 +1,4 @@
-"""Rename-and-sync promotion: only changed files upload, and a partial run resumes in place."""
+"""Promotion by batch: only changed files upload, and a partial run resumes in place."""
 
 from __future__ import annotations
 
@@ -18,34 +18,38 @@ def first_run_then_age_it(sandbox, name=PREVIOUS):
     sandbox.reset_logs()
 
 
-def test_given_no_previous_snapshot_when_run_then_the_tree_is_staged_and_moved_whole(sandbox):
+def test_given_no_previous_snapshot_when_run_then_batches_stage_before_the_atomic_move(sandbox):
     sandbox.make_repo("r")
 
     summary = snapshot_run(sandbox.load(), RunRequest())
 
     assert summary.exit_code == 0, summary.fatal_error
     assert sandbox.calls_of("sync") == []
-    assert [c[0] for c in sandbox.rclone_calls() if c[0] in {"copy", "moveto"}] == [
-        "copy",
-        "moveto",
-    ]
+    calls = [c for c in sandbox.rclone_calls() if c[0] in {"copy", "moveto"}]
+    assert [c[0] for c in calls] == ["copy", "copy", "moveto"]
+    assert all("--files-from-raw" in c and "--checksum" in c for c in calls[:-1])
     assert (sandbox.projects_drive / summary.snapshot_name / "zips" / "r.zip").is_file()
 
 
 def test_given_unchanged_repo_when_next_run_then_only_the_manifests_upload(sandbox):
     sandbox.make_repo("r")
     first_run_then_age_it(sandbox)
+    older_partial = sandbox.seed_snapshot("", ARCHIVED)
+    (older_partial / MARKER).write_text("update in progress\n")
 
     summary = snapshot_run(sandbox.load(), RunRequest())
 
     assert summary.exit_code == 0, summary.fatal_error
-    sent = set(sandbox.rclone_transfers()[-1])
-    assert sent <= {".repo-snapshot-managed", "MANIFEST.md", "manifest.json"}
-    assert "--checksum" in sandbox.calls_of("sync")[0]
+    archive, *batches = sandbox.rclone_transfers()
+    assert archive
+    sent = {f for batch in batches for f in batch}
+    assert sent and sent <= {".repo-snapshot-managed", "MANIFEST.md", "manifest.json"}
+    assert all("--checksum" in c for c in sandbox.calls_of("copy")[1:])
     drive = sandbox.projects_drive
     assert not (drive / PREVIOUS).exists()
     assert (drive / summary.snapshot_name / "zips" / "r.zip").is_file()
     assert summary.archive.moved_to_archive == [PREVIOUS]
+    assert (older_partial / MARKER).is_file()
 
 
 def test_given_changed_repo_when_next_run_then_its_zip_uploads(sandbox):
@@ -57,7 +61,7 @@ def test_given_changed_repo_when_next_run_then_its_zip_uploads(sandbox):
     summary = snapshot_run(sandbox.load(), RunRequest())
 
     assert summary.exit_code == 0, summary.fatal_error
-    sent = sandbox.rclone_transfers()[-1]
+    sent = {f for batch in sandbox.rclone_transfers()[1:] for f in batch}
     assert "zips/r.zip" in sent and "zips/quiet.zip" not in sent
 
 
@@ -95,17 +99,17 @@ def test_given_archive_copy_fails_when_run_then_previous_snapshot_is_untouched(
     assert {"moveto", "sync"}.isdisjoint(c[0] for c in sandbox.rclone_calls())
 
 
-def test_given_sync_fails_after_rename_when_next_run_then_it_resumes_into_the_same_folder(
+def test_given_batch_copy_fails_after_rename_when_next_run_then_it_resumes_into_the_same_folder(
     sandbox, monkeypatch
 ):
     sandbox.make_repo("r")
     first_run_then_age_it(sandbox)
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "sync")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "copy-batch")
 
     failed = snapshot_run(sandbox.load(), RunRequest())
 
     assert failed.exit_code != 0
-    assert "resumes the sync into the same folder" in (failed.fatal_error or "")
+    assert "resume from its checkpoint" in (failed.fatal_error or "")
     drive = sandbox.projects_drive
     held = drive / failed.snapshot_name
     assert (held / MARKER).is_file() and not (drive / PREVIOUS).exists()
@@ -113,11 +117,11 @@ def test_given_sync_fails_after_rename_when_next_run_then_it_resumes_into_the_sa
     assert archived == [PREVIOUS]
 
     monkeypatch.delenv("FAKE_RCLONE_FAIL")
-    held.rename(drive / "snapshot-20260103-000000")
     sandbox.reset_logs()
     resumed = snapshot_run(sandbox.load(), RunRequest())
 
     assert resumed.exit_code == 0, resumed.fatal_error
+    assert resumed.snapshot_name == failed.snapshot_name
     live = [p for p in drive.iterdir() if p.name.startswith("snapshot-")]
     assert [p.name for p in live] == [resumed.snapshot_name]
     assert not (live[0] / MARKER).exists()
@@ -126,29 +130,26 @@ def test_given_sync_fails_after_rename_when_next_run_then_it_resumes_into_the_sa
     assert resumed.archive.moved_to_archive == []
 
 
-def test_given_final_folder_already_exists_when_run_then_sync_resumes_without_a_rename(sandbox):
+def test_given_pre_checkpoint_incomplete_folder_when_run_then_resume_without_a_rename(sandbox):
     sandbox.make_repo("r")
     cfg = sandbox.load()
     done = snapshot_run(cfg, RunRequest())
     assert done.exit_code == 0, done.fatal_error
     drive = sandbox.projects_drive
-    (drive / done.snapshot_name / "zips" / "r.zip").unlink()
-    (drive / done.snapshot_name / MARKER).write_text("update in progress\n")
+    legacy = drive / PREVIOUS
+    (drive / done.snapshot_name).rename(legacy)
+    (legacy / "zips" / "r.zip").unlink()
+    (legacy / MARKER).write_text("update in progress\n")
     sandbox.reset_logs()
 
-    from repo_snapshot import runner
-
-    real = runner.snapshot_timestamp
-    runner.snapshot_timestamp = lambda c, now: (done.snapshot_name.removeprefix("snapshot-"), now)
-    try:
-        again = snapshot_run(cfg, RunRequest())
-    finally:
-        runner.snapshot_timestamp = real
+    again = snapshot_run(cfg, RunRequest())
 
     assert again.exit_code == 0, again.fatal_error
-    assert sandbox.calls_of("moveto") == [] and sandbox.calls_of("copy") == []
-    assert (drive / done.snapshot_name / "zips" / "r.zip").is_file()
-    assert not (drive / done.snapshot_name / MARKER).exists()
+    assert again.snapshot_name == PREVIOUS
+    assert sandbox.calls_of("moveto") == []
+    assert all("--files-from-raw" in c for c in sandbox.calls_of("copy"))
+    assert (legacy / "zips" / "r.zip").is_file()
+    assert not (legacy / MARKER).exists()
 
 
 def test_given_incomplete_local_tree_when_promoting_then_nothing_on_the_drive_changes(sandbox):
@@ -180,7 +181,7 @@ def test_given_incomplete_local_tree_when_promoting_then_nothing_on_the_drive_ch
     assert (sandbox.projects_drive / PREVIOUS / "zips" / "r.zip").is_file()
 
 
-def test_given_a_repo_left_the_snapshot_when_next_run_then_its_subtree_is_purged_before_the_sync(
+def test_given_a_repo_left_the_snapshot_when_next_run_then_its_subtree_is_purged_before_copy(
     sandbox,
 ):
     sandbox.make_repo("r")
@@ -194,8 +195,8 @@ def test_given_a_repo_left_the_snapshot_when_next_run_then_its_subtree_is_purged
     live = sandbox.projects_drive / summary.snapshot_name
     assert not (live / "repos" / "gone").exists() and not (live / "zips" / "gone.zip").exists()
     assert (live / "repos" / "r").is_dir() and (live / "zips" / "r.zip").is_file()
-    order = [c[0] for c in sandbox.rclone_calls() if c[0] in {"purge", "sync"}]
-    assert order == ["purge", "sync"]
+    order = [c[0] for c in sandbox.rclone_calls() if c[0] == "purge" or "--files-from-raw" in c]
+    assert order[0] == "purge" and "copy" in order[1:]
     purged = sandbox.calls_of("purge")
     assert len(purged) == 1 and purged[0][1].endswith(f"{summary.snapshot_name}/repos/gone")
 

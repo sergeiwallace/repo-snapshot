@@ -19,29 +19,24 @@ login, nothing exported) abort the run.
 
 ### How a snapshot is promoted
 
-With no previous snapshot on the drive, the tree uploads whole to a staging folder and moves
-into place with one server-side rename. Every later run renames and syncs instead, so a day
-with few changes uploads few files:
+The first run copies batches into a marked staging folder and then moves it into place. On
+later runs, the previous snapshot's manifests and zips are archived and checked by file count
+and bytes. The previous folder is then marked `.sync-incomplete` and renamed to the new dated
+name. The uploader removes obsolete paths and runs `rclone copy --checksum` on each batch, so
+unchanged files and deterministic repo zips keep their remote copies. With `--skip-archive`,
+the uploader stages a separate snapshot and leaves the previous one in place.
 
-1. the previous snapshot's manifests and zips are copied into the archive folder and read back
-   (file count and bytes must match) before anything else moves; the browsable tree is not
-   archived because each zip holds the repo's full content;
-2. the previous folder gets a `.sync-incomplete` flag, then is renamed to the new dated name in
-   one Drive operation;
-3. each folder, at the top level or one level down (such as `repos/<name>`), that the staged tree
-   no longer has (a repo that left the snapshot) is purged with one Drive call, because `rclone sync` deletes one object at a
-   time and thousands of them outlast a run's time limit;
-4. the staged tree is synced into it with `rclone sync --checksum`, so an unchanged repo's zip
-   (byte-identical from day to day) is not sent again;
-5. the flag is removed once every expected file is present.
+Smaller repos go first. Large repos split by file count and bytes. A timeout can split a batch
+again, and the remaining batches continue. If any batch is still outstanding, the command
+exits non-zero and keeps the incomplete folder. Repeat the same command and repo selection
+with the same local state directory to resume. The run re-exports and re-scans current repo
+inputs, checks completed batches by
+targeted remote size and count, and copies anything missing or changed.
 
-If the copy or its read-back fails, the run stops with the previous snapshot untouched. If the
-sync fails after the rename, the run exits non-zero and the folder keeps its `.sync-incomplete`
-flag. The next run renames it again and finishes the sync into the same folder. It never
-deletes it, and never archives it a second time. Until then `LATEST_SNAPSHOT.md` still names the
-previous snapshot. A SIGTERM (a service manager's timeout) ends the run the same way, with
-the kill recorded in `last-run.json`. `--skip-archive` keeps the old behaviour: a full upload to a new folder, with
-the previous one left in place.
+The per-snapshot journal is under `uploads/` in the state directory. `progress.json` tracks
+the most recent upload, and `repo-snapshot status` shows its completed and outstanding batches.
+Per-batch log lines include counts, bytes, elapsed time, and a rolling processing rate and ETA.
+The incomplete marker is cleared and the latest pointer is updated after verification.
 
 It works with no AI client at all. The same operations are also an MCP server and a portable
 skill for Claude Code, Codex and Antigravity.
@@ -52,7 +47,10 @@ Python 3.11+, `git`, [`rclone`](https://rclone.org) with a configured remote (cr
 rclone), and [`gitleaks`](https://github.com/gitleaks/gitleaks) (required by default; set
 `secret_scan.required = false` to fall back to the filename guard only). A blocked repo's error
 lists each finding as `rule in file:line (line hash H)`; after reviewing it with `gitleaks --redact`, list it under
-`[[secret_scan.allow_fingerprints]]` as `<repo>:<file>:<rule>:<H>` with a reason (H is a truncated SHA-256 of the flagged line, so the allowance follows the line when edits above it move it, and lapses when the line changes), or skip a rule
+`[[secret_scan.allow_fingerprints]]` as `<repo>:<file>:<rule>:<H>` with a `reason`,
+`reviewer`, and `reviewed_on` date (`YYYY-MM-DD`). H is the truncated SHA-256 of the flagged
+line or multiline span. An allowance follows the match as it moves and lapses when its content changes. Legacy
+reason-only entries still apply and the run reports missing review metadata. You can also skip a rule
 from that repo's own `.gitleaks.toml` with a `[[secret_scan.skip_custom_rules]]` table (`repo`, `rules`, `reason`). The custom-rule skip list refuses built-in rule IDs (gitleaks 8.30.1 list), even if a repo redefines them.
 
 ## Install
@@ -95,6 +93,24 @@ Layers, lowest to highest precedence: packaged defaults, machine defaults (`[log
 `REPO_SNAPSHOT_SECTION__KEY` environment variables, then repeatable `--set section.key=value`.
 Unknown keys are errors. See `config/repo-snapshot.template.toml` for every setting.
 
+| `[remote]` setting | Default | Purpose |
+|---|---:|---|
+| `batch_max_files` | 250 | Maximum files in one batch |
+| `batch_max_bytes` | 268435456 | Maximum bytes in one batch. A larger individual file travels alone |
+| `batch_timeout_seconds` | 300 | Deadline for one batch attempt |
+| `batch_parallelism` | 1 | Maximum concurrent batches from different repos |
+| `batch_adaptive` | true | Shrink after timeouts and grow after fast copies |
+| `batch_min_files` / `batch_min_bytes` | 1 / 1 | Lower bounds for adaptive limits |
+| `batch_retries` | 2 | Additional attempts per batch per invocation |
+
+To skip bulky generated files, add a glob such as `docs/evidence/**/*.png` to the existing
+`[export].exclude_paths` or a repo's `[export].repo_exclude_paths`. Keep your existing exclusion
+globs when editing the list. Both manifests report the export globs that matched and the total
+number of excluded files.
+
+The [upload decisions](docs/questions-batched-upload.md) and [scrub findings](docs/scrub-findings.md)
+record the resume and review behavior.
+
 Repository selection is fail-closed: `exclude_repos` globs and symlinks are rejected before any
 Git read, `allowed_remote_owners` and `denied_remote_patterns` filter on the origin URL, and
 `include_repos` only bypasses the owner allowlist.
@@ -112,9 +128,11 @@ repo_exclude_paths = { myrepo = ["tests/sensitive-fixtures/**"] }
 Both exclusion settings are optional. They add repo-relative globs to the `[export]` exclusions
 and filter both output formats before scanning. In `scrub` mode, flagged lines in the staged
 copy become `[SCRUBBED by repo-snapshot: <rule>]` with line counts preserved, and files flagged
-by name are omitted. The repo is exported with status `SCRUBBED` in `secret_scan_status` after
-a clean rescan. The manifest lists what was scrubbed using paths, rules and line hashes.
-Unresolved findings still block the repo. The default `fail_repo` policy drops a repo on its
+by name are omitted. A rescan can expose more findings in a file. The uploader makes a
+second pass over those lines, then omits files with persistent, locatable findings and scans
+again. The repo is exported with status `SCRUBBED` after a clean rescan. The manifest records
+paths, rules, line numbers and line hashes. Unresolved findings still block the repo. The default
+`fail_repo` policy drops a repo on its
 first blocking finding, and `fail_run` aborts the snapshot.
 
 ## Logs

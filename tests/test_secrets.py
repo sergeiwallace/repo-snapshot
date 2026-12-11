@@ -79,9 +79,10 @@ def test_given_content_and_filename_findings_when_scrubbed_then_only_clean_bytes
 
 @pytest.mark.parametrize("policy", ["scrub", "fail_repo"])
 def test_given_unresolved_finding_when_export_runs_then_no_blocked_artifact_is_uploaded(
-    sandbox, policy
+    sandbox, policy, monkeypatch
 ):
-    # The fake reports its first hit for each rule in a file. A second hit survives the scrub.
+    if policy == "scrub":
+        monkeypatch.setenv("FAKE_GITLEAKS_NO_LINE", "1")
     sandbox.make_repo("leaky", {"notes.txt": f"{LEAK}\n{LEAK}\n"})
     sandbox.make_repo("clean")
     cfg = sandbox.load(f'[secret_scan]\non_finding = "{policy}"\n')
@@ -91,7 +92,7 @@ def test_given_unresolved_finding_when_export_runs_then_no_blocked_artifact_is_u
     clean, leaky = summary.repos
     assert summary.exit_code == 10 and clean.export_status == "EXPORTED"
     assert leaky.export_status == "BLOCKED_SECRET" and leaky.secret_scan_status == "BLOCKED"
-    assert f"notes.txt:{2 if policy == 'scrub' else 1}" in leaky.error
+    assert ("notes.txt" if policy == "scrub" else "notes.txt:1") in leaky.error
     assert ("leaky: scrub did not clear the findings" in summary.warnings) == (policy == "scrub")
     (snap,) = snapshot_dirs(sandbox)
     assert not (snap / "zips" / "leaky.zip").exists()
@@ -119,6 +120,40 @@ def test_given_scan_path_exclusions_when_exported_then_globs_filter_both_outputs
         with zipfile.ZipFile(snap / "zips" / f"{result.name}.zip") as zf:
             assert zf.namelist() == expected
         assert result.excluded_files == 3 - len(expected)
+
+
+def test_given_rescan_reveals_later_match_when_scrubbing_then_both_matches_are_removed(sandbox):
+    sandbox.make_repo("sample", {"notes.txt": f"{LEAK}\npublic note\n{LEAK}\n"})
+    cfg = sandbox.write_config(SCRUB)
+
+    outcome = sandbox.cli("run", "--config", str(cfg), "--json")
+
+    assert outcome.returncode == 0, outcome.stderr
+    (repo,) = json.loads(outcome.stdout)["repos"]
+    assert repo["secret_scan_status"] == "SCRUBBED"
+    assert [item["line"] for item in repo["scrubbed_findings"]] == [1, 3]
+    (snap,) = snapshot_dirs(sandbox)
+    assert (snap / "repos/sample/notes.txt").read_text() == (
+        "[SCRUBBED by repo-snapshot: fake-leak]\npublic note\n"
+        "[SCRUBBED by repo-snapshot: fake-leak]\n"
+    )
+    assert LEAK not in all_text(sandbox)
+
+
+def test_given_persistent_finding_when_scrubbing_then_drop_only_the_affected_file(sandbox):
+    sandbox.make_repo("sample", {"notes.txt": (LEAK + "\n") * 5, "public.md": "Public note\n"})
+    cfg = sandbox.write_config(SCRUB)
+
+    done = sandbox.cli("run", "--config", str(cfg), "--json", check=True)
+
+    (repo,) = json.loads(done.stdout)["repos"]
+    assert repo["secret_scan_status"] == "SCRUBBED"
+    assert repo["excluded_files"] == 1 and repo["files"] == 1
+    (snap,) = snapshot_dirs(sandbox)
+    with zipfile.ZipFile(snap / "zips/sample.zip") as exported:
+        assert exported.namelist() == ["public.md"]
+    assert not (snap / "repos/sample/notes.txt").exists()
+    assert LEAK not in all_text(sandbox)
 
 
 def test_given_tracked_env_file_when_fail_repo_then_that_repo_is_dropped_others_upload_exit_10(
@@ -250,6 +285,24 @@ def test_given_reviewed_fingerprint_when_scanned_then_repo_uploads_and_run_says_
     assert LEAK not in all_text(sandbox).replace(f"key = {LEAK}", "")
 
 
+def test_fingerprint_review_requires_reviewer_and_date_together(sandbox):
+    sandbox.make_repo("sample", {"notes.txt": f"{LEAK}\n"})
+    tracked = allow(f"sample:notes.txt:fake-leak:{line_hash(LEAK)}") + 'reviewer = "Operator"\n'
+    incomplete = sandbox.write_config(tracked)
+
+    refused = sandbox.cli("run", "--config", str(incomplete), "--json")
+
+    assert refused.returncode == 78
+    assert "reviewer and reviewed_on" in refused.stderr
+    assert not sandbox.rclone_calls()
+    config = sandbox.write_config(tracked + 'reviewed_on = "2026-12-11"\n')
+    shown = sandbox.cli("config", "show", "--effective", "--config", str(config), check=True)
+    assert 'reviewer = "Operator"' in shown.stdout
+    assert 'reviewed_on = "2026-12-11"' in shown.stdout
+    done = sandbox.cli("run", "--config", str(config), "--json", check=True)
+    assert json.loads(done.stdout)["repos"][0]["secret_scan_status"] == "CLEAN"
+
+
 def test_given_fingerprint_for_other_line_when_scanned_then_new_hit_in_same_file_still_blocks(
     sandbox,
 ):
@@ -279,6 +332,25 @@ def test_given_allowed_line_text_changes_when_scanned_then_it_blocks_again(sandb
     summary = snapshot_run(cfg, RunRequest())
 
     assert summary.repos[0].export_status == "BLOCKED_SECRET"
+
+
+def test_a_multiline_finding_requires_the_entire_span_to_match_its_fingerprint(
+    sandbox, monkeypatch
+):
+    source = "start of match"
+    sandbox.make_repo("sample", {"notes.txt": f"{source}\n{LEAK}\n"})
+    monkeypatch.setenv("FAKE_GITLEAKS_SPAN_NEXT_LINE", "1")
+    prefix = "sample:notes.txt:fake-leak:"
+    config = sandbox.write_config(allow(prefix + line_hash(source)))
+
+    blocked = sandbox.cli("run", "--config", str(config), "--json")
+
+    assert blocked.returncode == 3
+    span_hash = line_hash(source + "\n" + LEAK)
+    assert span_hash in json.loads(blocked.stdout)["repos"][0]["error"]
+    config = sandbox.write_config(allow(prefix + span_hash))
+    done = sandbox.cli("run", "--config", str(config), "--json", check=True)
+    assert json.loads(done.stdout)["repos"][0]["export_status"] == "EXPORTED"
 
 
 def test_given_blocked_repo_when_scanned_then_the_error_names_the_line_hash_to_allow(sandbox):

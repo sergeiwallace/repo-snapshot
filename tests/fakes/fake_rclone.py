@@ -6,6 +6,7 @@ Environment:
   FAKE_RCLONE_FAIL   comma list of ``<command>[:expired|:notfound]`` forcing that command to fail
   FAKE_RCLONE_STDERR_EXTRA  text appended to the failure message (to test redaction)
   FAKE_RCLONE_FREE_BYTES  free space reported by ``about`` (default 30 TiB)
+  FAKE_RCLONE_TIMEOUT_FILE  pause a filtered copy containing this exact path
 
 ``copy`` and ``sync`` also log ``{"transferred": [...]}`` naming the files whose content
 actually moved, and ``sync`` compares content (as ``--checksum`` does), never mtimes.
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 
 VALUE_FLAGS = {
@@ -29,6 +31,7 @@ VALUE_FLAGS = {
     "--bwlimit",
     "--timeout",
     "--stats",
+    "--files-from-raw",
 }
 LIST_FLAGS = {"--include", "--exclude"}
 BOOL_FLAGS = {
@@ -40,6 +43,8 @@ BOOL_FLAGS = {
     "--checksum",
     "-v",
     "--stats-one-line",
+    "--no-traverse",
+    "--stat",
 }
 
 
@@ -106,9 +111,24 @@ def main(argv: list[str]) -> int:
             pos.append(a)
         i += 1
 
+    raw = flags.get("--files-from-raw")
+    paths = sys.stdin.read().split("\n")[:-1] if raw == "-" else None
+    if cmd == "copy" and paths is not None:
+        log_path = os.environ.get("FAKE_RCLONE_LOG")
+        if log_path:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"batch": paths}) + "\n")
+        if os.environ.get("FAKE_RCLONE_TIMEOUT_FILE") in paths:
+            print("injected test timeout", file=sys.stderr, flush=True)
+            time.sleep(2)
+
     for item in filter(None, os.environ.get("FAKE_RCLONE_FAIL", "").split(",")):
         name, _, mode = item.partition(":")
-        if name == cmd:
+        if (
+            name == cmd
+            or (name == "copy-batch" and cmd == "copy" and paths is not None)
+            or (name == "pointer" and cmd == "rcat" and pos[0].endswith("/LATEST_SNAPSHOT.md"))
+        ):
             extra = os.environ.get("FAKE_RCLONE_STDERR_EXTRA", "")
             if mode == "notfound":
                 print("directory not found", extra, file=sys.stderr)
@@ -150,10 +170,30 @@ def main(argv: list[str]) -> int:
         print("\n".join(names))
         return 0
     includes, excludes = lists.get("--include", []), lists.get("--exclude", [])
+    if cmd == "lsjson":
+        p = resolve(pos[0])
+        if flags.get("--stat"):
+            print(
+                json.dumps({"IsDir": p.is_dir(), "Size": p.stat().st_size} if p.exists() else None)
+            )
+        else:
+            print(json.dumps([{"Path": rel} for rel in _files(p, [], [])]))
+        return 0
+    if cmd == "copyto":
+        src, dst = resolve(pos[0]), resolve(pos[1])
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.is_file() or dst.read_bytes() != src.read_bytes():
+            shutil.copyfile(src, dst)
+        return 0
     if cmd == "copy":
         src, dst = resolve(pos[0]), resolve(pos[1])
         moved = []
-        for rel, f in _files(src, includes, excludes).items():
+        wanted = (
+            _files(src, includes, excludes)
+            if paths is None
+            else {rel: src / rel for rel in paths if (src / rel).is_file()}
+        )
+        for rel, f in wanted.items():
             if not (dst / rel).is_file() or (dst / rel).read_bytes() != f.read_bytes():
                 (dst / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(f, dst / rel)
@@ -181,7 +221,11 @@ def main(argv: list[str]) -> int:
         if not p.is_dir():
             print("directory not found", file=sys.stderr)
             return 3
-        found = _files(p, includes, excludes).values()
+        found = (
+            _files(p, includes, excludes).values()
+            if paths is None
+            else [p / rel for rel in paths if (p / rel).is_file()]
+        )
         print(json.dumps({"count": len(found), "bytes": sum(f.stat().st_size for f in found)}))
         return 0
     if cmd == "deletefile":
@@ -206,6 +250,9 @@ def main(argv: list[str]) -> int:
         dst = resolve(pos[0])
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(sys.stdin.buffer.read())
+        return 0
+    if cmd == "mkdir":
+        resolve(pos[0]).mkdir(parents=True, exist_ok=True)
         return 0
     if cmd == "cat":
         p = resolve(pos[0])

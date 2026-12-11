@@ -1,7 +1,7 @@
 """Fake ``gitleaks``: flags files with the synthetic markers FAKE_LEAK_, FAKE_PRIVACY_ or FAKE_GENERIC_ followed by 8+ chars.
 
-Mirrors the real CLI surface used by repo-snapshot: ``detect --no-git --source DIR --redact
---no-banner --exit-code N --report-format json --report-path FILE`` and ``version``.
+Mirrors the scanner's directory scan and version commands. Writes finding metadata to
+the requested report path or stdout when the path is "-".
 Reports carry only RuleID, File and StartLine, never the matched text.
 """
 
@@ -25,7 +25,13 @@ def main(argv: list[str]) -> int:
     opts = {}
     it = iter(argv[1:])
     for a in it:
-        if a in ("--source", "--exit-code", "--report-format", "--report-path"):
+        if a in (
+            "--source",
+            "--exit-code",
+            "--report-format",
+            "--report-path",
+            "--report-template",
+        ):
             opts[a] = next(it)
     root = Path(opts["--source"])
     findings = []
@@ -38,10 +44,14 @@ def main(argv: list[str]) -> int:
             if hit:
                 line = data[: hit.start()].count(b"\n") + 1
                 item = {"RuleID": rule, "File": str(p), "StartLine": line}
+                if os.environ.get("FAKE_GITLEAKS_SPAN_NEXT_LINE"):
+                    item.update(StartLine=line - 1, EndLine=line)
                 if os.environ.get("FAKE_GITLEAKS_NO_LINE"):
                     del item["StartLine"]
                 findings.append(item)
-    if opts.get("--report-path"):
+    if opts.get("--report-path") == "-":
+        print(json.dumps(findings))
+    elif opts.get("--report-path"):
         Path(opts["--report-path"]).write_text(json.dumps(findings), encoding="utf-8")
     return int(opts.get("--exit-code", "1")) if findings else 0
 

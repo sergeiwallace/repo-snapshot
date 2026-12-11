@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -47,12 +48,14 @@ from .manifest import (
     render_manifest_json,
     render_manifest_md,
     render_marker,
+    sha256_text,
     totals,
 )
-from .remote import PromoteResult, Rclone, promote_and_archive
-from .retention import RetentionResult, apply_retention, snapshot_regex
+from .remote import Rclone, completed_snapshots, plan_upload, promote_and_archive
+from .retention import RetentionResult, apply_retention
 from .secrets import SCRUBBED
 from .sync import NEEDS_ATTENTION, SyncResult, sync_repo
+from .upload import read_upload_summary
 
 log = get_logger("runner")
 
@@ -142,6 +145,7 @@ class RunSummary(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     excluded: list[dict[str, str]] = Field(default_factory=list)
     repos: list[RepoResult] = Field(default_factory=list)
+    upload: dict[str, Any] | None = None
 
 
 class Check(BaseModel):
@@ -162,6 +166,7 @@ class StatusReport(BaseModel):
     latest_remote: dict[str, str] | None = None
     remote_error: str | None = None
     state_dir: str = ""
+    upload: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +299,7 @@ async def _process_repo(
                 result.commit_sha, result.commit_date = outcome.commit_sha, outcome.commit_date
                 result.latest_subject = outcome.latest_subject
                 result.files, result.excluded_files = outcome.files, outcome.excluded_files
+                result.export_exclude_paths = outcome.exclude_globs
                 result.raw_bytes, result.zip_bytes = outcome.raw_bytes, outcome.zip_bytes
                 result.zip_sha256, result.error = outcome.zip_sha256, outcome.error
                 if (scan := outcome.scan) is not None:
@@ -302,7 +308,25 @@ async def _process_repo(
                         warnings.append(scan.warning)
                     if scan.status == SCRUBBED:
                         result.scrubbed_findings = scan.findings
-                        warnings.extend(f"{cand.name}: scrubbed {f}" for f in scan.findings)
+                        warnings.extend(f"{cand.name}: scrubbed {f}" for f in scan.findings[:5])
+                        if len(scan.findings) > 5:
+                            detail = (
+                                "manifest.json"
+                                if cfg.export.emit_json_manifest
+                                else "the JSON summary"
+                            )
+                            warnings.append(
+                                f"{cand.name}: {len(scan.findings)} findings scrubbed "
+                                f"({scan.dropped_files} files omitted). See {detail}."
+                            )
+                        for finding in scan.findings:
+                            log.debug(
+                                "finding_scrubbed",
+                                rule=finding.rule,
+                                path=finding.file,
+                                line=finding.line,
+                                fingerprint=finding.line_hash,
+                            )
                 if outcome.status == BLOCKED_SECRET and cfg.secret_scan.on_finding == "fail_run":
                     abort.set()
                 if outcome.status == FAILED:
@@ -398,6 +422,33 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
         now = utc_now()
         ts, when = snapshot_timestamp(cfg, now)
         name = f"{cfg.remote.snapshot_prefix}{ts}"
+        upload = None
+        if pre.rclone is not None:
+            archiving = not req.skip_archive and cfg.retention.archive_previous_on_promote
+            scope = sha256_text(
+                json.dumps(
+                    [
+                        cfg.remote_root,
+                        cfg.remote.snapshot_prefix,
+                        str(cfg.projects_dir.resolve()),
+                        req.mode,
+                        archiving,
+                        sorted(set(req.repos)) if req.repos is not None else None,
+                    ]
+                )
+            )
+            upload = await asyncio.to_thread(
+                plan_upload,
+                pre.rclone,
+                ts,
+                now,
+                scope=scope,
+                archiving=archiving,
+                allow_legacy=req.repos is None,
+            )
+            name = upload.snapshot_name
+            now = datetime.fromisoformat(upload.created_at)
+            _, when = snapshot_timestamp(cfg, now)
         summary.snapshot_name = name
         snap = staging / "snapshot"
         include_tree = cfg.export.emit_browsable_tree
@@ -425,18 +476,33 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
             expected.append("manifest.json")
         if cfg.export.emit_zips:
             expected += [f"zips/{r.name}.zip" for r in exported]
-        promoted: PromoteResult = await asyncio.to_thread(
-            promote_and_archive,
-            pre.rclone,
-            cfg,
-            snap,
-            ts,
-            when,
-            expected_files=expected,
-            repo_count=len(exported),
-            total_bytes=totals(summary.repos, include_tree=include_tree)["total_bytes"],
-            archive_previous=not req.skip_archive,
+        stop_upload = Event()
+        uploading = asyncio.create_task(
+            asyncio.to_thread(
+                promote_and_archive,
+                pre.rclone,
+                cfg,
+                snap,
+                ts,
+                when,
+                expected_files=expected,
+                repo_count=len(exported),
+                total_bytes=totals(summary.repos, include_tree=include_tree)["total_bytes"],
+                archive_previous=not req.skip_archive,
+                progress=upload,
+                stop=stop_upload,
+            )
         )
+        try:
+            promoted = await asyncio.shield(uploading)
+        except asyncio.CancelledError:
+            # Keep the staging files and run lock until active copies have recorded their outcomes.
+            stop_upload.set()
+            await asyncio.gather(uploading, return_exceptions=True)
+            raise
+        finally:
+            assert upload is not None
+            summary.upload = upload.summary()
         summary.remote_path = promoted.remote_path
         summary.archive = ArchiveInfo(
             moved_to_archive=promoted.moved_to_archive,
@@ -456,9 +522,8 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
 
 
 def _plan_remote(cfg: SnapshotConfig, rc: Rclone, summary: RunSummary) -> None:
-    pattern = snapshot_regex(cfg.remote.snapshot_prefix)
     try:
-        current = [n for n in rc.lsf("", dirs_only=True) if pattern.match(n)]
+        current = completed_snapshots(rc)
         summary.archive.moved_to_archive = sorted(current)
         planned = apply_retention(
             rc,
@@ -584,8 +649,7 @@ def snapshot_archive(
             raise RunFatal("rclone is not installed or not on PATH")
         rc = Rclone(cfg)
         rc.probe_root()
-        pattern = snapshot_regex(cfg.remote.snapshot_prefix)
-        current = sorted(n for n in rc.lsf("", dirs_only=True) if pattern.match(n))
+        current = completed_snapshots(rc)
         superseded = current[:-1]
         if req.dry_run:
             summary.archive.moved_to_archive = superseded
@@ -630,6 +694,10 @@ def snapshot_status(cfg: SnapshotConfig, req: StatusRequest | None = None) -> St
         except (OSError, json.JSONDecodeError) as exc:
             report.remote_error = f"cannot read last-run.json: {exc}"
     report.lock_held = lock_is_held(cfg.state_dir / "run.lock")
+    try:
+        report.upload = read_upload_summary(cfg.state_dir)
+    except (ValueError, OSError):
+        report.remote_error = "cannot read progress.json"
     if which("rclone") is not None:
         try:
             text = Rclone(cfg).cat(cfg.remote.latest_pointer_filename)

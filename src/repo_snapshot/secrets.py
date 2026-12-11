@@ -6,6 +6,7 @@ with ``--redact``; matched text is never copied into results or logs.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fnmatch
 import hashlib
@@ -42,6 +43,11 @@ SECRET_FILENAME_PATTERNS = (
     "id_ecdsa*",
     "id_dsa*",
 )
+_METADATA_REPORT = (
+    "[{{range $i, $f := .}}{{if $i}},{{end}}"
+    '{{dict "File" $f.File "RuleID" $f.RuleID "StartLine" $f.StartLine '
+    '"EndLine" $f.EndLine | toJson}}{{end}}]'
+)
 
 
 @dataclass(frozen=True)
@@ -68,7 +74,9 @@ def line_hash(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8", "replace")).hexdigest()[:12]
 
 
-def _flagged_line_hash(tree: Path, rel: str, line: int, cache: dict[str, list[str]]) -> str:
+def _flagged_line_hash(
+    tree: Path, rel: str, line: int, end: int, cache: dict[str, list[str]]
+) -> str:
     if not line:
         return ""
     if rel not in cache:
@@ -77,7 +85,7 @@ def _flagged_line_hash(tree: Path, rel: str, line: int, cache: dict[str, list[st
         except OSError:
             cache[rel] = []
     lines = cache[rel]
-    return line_hash(lines[line - 1]) if line <= len(lines) else ""
+    return line_hash("\n".join(lines[line - 1 : end])) if end <= len(lines) else ""
 
 
 @dataclass
@@ -86,6 +94,8 @@ class ScanResult:
     findings: list[SecretFinding] = field(default_factory=list)
     detail: str = ""
     warning: str = ""
+    dropped_files: int = 0
+    bytes_delta: int = 0
 
     def summary(self) -> str:
         if self.findings:
@@ -134,7 +144,9 @@ def _finding_path(tree: Path, rel: str) -> Path | None:
     return path if path.is_file() and path.resolve() == tree.resolve() / relative else None
 
 
-def scrub_findings(tree: Path, findings: list[SecretFinding]) -> tuple[int, int] | None:
+def scrub_findings(
+    tree: Path, findings: list[SecretFinding], *, drop_files: bool = False
+) -> tuple[int, int] | None:
     """Repair the private export tree; return dropped files and the change in raw bytes."""
     by_file: dict[str, list[SecretFinding]] = {}
     for finding in findings:
@@ -163,6 +175,11 @@ def scrub_findings(tree: Path, findings: list[SecretFinding]) -> tuple[int, int]
                 for i in range(f.line - 1, end):
                     ending = lines[i][len(lines[i].rstrip(b"\r\n")) :]
                     lines[i] = placeholder + ending
+            if drop_files:
+                path.unlink()
+                dropped += 1
+                bytes_delta -= len(original)
+                continue
             scrubbed = b"".join(lines)
             if scrubbed != original:
                 replacement.write_bytes(scrubbed)
@@ -170,6 +187,53 @@ def scrub_findings(tree: Path, findings: list[SecretFinding]) -> tuple[int, int]
                 replacement.replace(path)
                 bytes_delta += len(scrubbed) - len(original)
     return dropped, bytes_delta
+
+
+async def scrub_staged_repo(
+    tree: Path,
+    scan: ScanResult,
+    cfg: SecretScanConfig,
+    *,
+    scanner_path: str | None,
+    nice: int,
+    repo: str,
+) -> ScanResult:
+    """Rescan after each edit, dropping persistent files only in the private staging tree."""
+    edited: set[SecretFinding] = set()
+    dropped = bytes_delta = 0
+    warnings = set()
+    for drop_files in (False, False, True):
+        if scan.warning:
+            warnings.add(scan.warning)
+        try:
+            result = await asyncio.to_thread(
+                scrub_findings, tree, scan.findings, drop_files=drop_files
+            )
+        except OSError:
+            break
+        if result is None:
+            break
+        dropped += result[0]
+        bytes_delta += result[1]
+        edited.update(scan.findings)
+        scan = await scan_staged_repo(
+            tree, None, cfg, scanner_path=scanner_path, nice=nice, repo=repo
+        )
+        if scan.status == CLEAN:
+            if scan.warning:
+                warnings.add(scan.warning)
+            return ScanResult(
+                SCRUBBED,
+                sorted(edited, key=lambda f: (f.file, f.line, f.rule)),
+                warning=" | ".join(sorted(warnings)),
+                dropped_files=dropped,
+                bytes_delta=bytes_delta,
+            )
+        if scan.status == ERROR:
+            break
+    warnings.add(f"{repo}: scrub did not clear the findings")
+    scan.warning = " | ".join(sorted(warnings))
+    return scan
 
 
 async def scan_staged_repo(
@@ -209,8 +273,11 @@ async def scan_staged_repo(
         )
 
     report_dir = Path(tempfile.mkdtemp(prefix="rs-scan-"))
-    report = report_dir / "report.json"
+    template = report_dir / "metadata.gotmpl"
     try:
+        # Redaction masks the matched secret. The metadata-only template also keeps
+        # report fields such as the surrounding source fragment out of the report.
+        template.write_text(_METADATA_REPORT, encoding="utf-8")
         res = await run_cmd(
             [
                 scanner_path,
@@ -218,14 +285,16 @@ async def scan_staged_repo(
                 "--no-git",
                 "--source",
                 str(tree),
-                "--redact",
+                "--redact=100",
                 "--no-banner",
                 "--exit-code",
                 "1",
                 "--report-format",
-                "json",
+                "template",
+                "--report-template",
+                str(template),
                 "--report-path",
-                str(report),
+                "-",
             ],
             timeout=cfg.timeout_seconds,
             nice=nice,
@@ -236,17 +305,18 @@ async def scan_staged_repo(
                 if findings
                 else ScanResult(CLEAN)
             )
-        raw: list = []
-        if report.is_file():
-            try:
-                parsed = json.loads(report.read_text(encoding="utf-8") or "[]")
-                raw = parsed if isinstance(parsed, list) else []
-            except (json.JSONDecodeError, UnicodeError, OSError):
-                raw = []
-        allowed = {a.fingerprint for a in cfg.allow_fingerprints}
+        if res.timed_out or res.returncode != 1:
+            why = "timed out" if res.timed_out else f"exit {res.returncode}"
+            return ScanResult(ERROR, detail=f"{cfg.tool} failed ({why})")
+        try:
+            parsed = json.loads(res.out)
+            raw = parsed if isinstance(parsed, list) else []
+        except (json.JSONDecodeError, UnicodeError):
+            raw = []
+        allowed = {a.fingerprint: a for a in cfg.allow_fingerprints}
         listed = {r for s in cfg.skip_custom_rules if s.repo == repo for r in s.rules}
         skippable = (listed & _custom_rule_ids(tree)) - BUILTIN_RULE_IDS
-        n_allowed = n_skipped = 0
+        n_allowed = n_skipped = n_legacy = 0
         file_lines: dict[str, list[str]] = {}
         for item in raw:
             if not isinstance(item, dict):
@@ -259,21 +329,30 @@ async def scan_staged_repo(
             line = raw_line if type(raw_line) is int and raw_line >= 1 else 0
             end_line = raw_end if type(raw_end) is int and raw_end >= line else 0
             digest = (
-                _flagged_line_hash(tree, rel, line, file_lines) if _finding_path(tree, rel) else ""
+                _flagged_line_hash(tree, rel, line, end_line or line, file_lines)
+                if _finding_path(tree, rel)
+                else ""
             )
-            if digest and f"{repo}:{rel}:{rule}:{digest}" in allowed:
+            review = allowed.get(f"{repo}:{rel}:{rule}:{digest}") if digest else None
+            if review is not None:
                 n_allowed += 1
+                n_legacy += not bool(review.reviewed_on)
             elif rule in skippable:
                 n_skipped += 1
             else:
                 findings.append(SecretFinding(rel, rule, "gitleaks", line, digest, end_line))
+        note = ""
+        if n_allowed or n_skipped:
+            note = (
+                f"{repo or 'repo'}: {n_allowed} finding(s) allowed by fingerprint, "
+                f"{n_skipped} skipped as custom privacy rules"
+            )
+            if n_legacy:
+                note += f" ({n_legacy} allowance(s) missing reviewer and date)"
         if findings:
-            return ScanResult(BLOCKED, sorted(set(findings), key=str))
+            return ScanResult(BLOCKED, sorted(set(findings), key=str), warning=note)
         if raw and n_allowed + n_skipped == len(raw):
-            note = f"{repo or 'repo'}: {n_allowed} finding(s) allowed by fingerprint, "
-            note += f"{n_skipped} skipped as custom privacy rules"
             return ScanResult(CLEAN, detail=note, warning=note)
-        why = "timed out" if res.timed_out else f"exit {res.returncode}"
-        return ScanResult(ERROR, detail=f"{cfg.tool} failed ({why})")
+        return ScanResult(ERROR, detail=f"{cfg.tool} failed (unusable report)")
     finally:
         shutil.rmtree(report_dir, ignore_errors=True)

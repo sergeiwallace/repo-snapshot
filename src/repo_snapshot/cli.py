@@ -119,6 +119,25 @@ def _emit(model: Any, json_out: bool, human: str) -> None:
         typer.echo(human)
 
 
+def _upload_table(upload: dict[str, Any]) -> list[str]:
+    state = "promoted" if upload["complete"] else "incomplete"
+    lines = [
+        "",
+        f"  Upload for {upload['snapshot_name']} ({state})",
+        "  Batches done / total       Bytes done / total",
+        f"  {upload['done']:>12} / {upload['total']:<10} "
+        f"{upload['bytes_done']:>10} / {upload['bytes_total']}",
+    ]
+    if upload["outstanding_batches"]:
+        lines.extend(["", "  Outstanding   State    Files       Bytes  Repository"])
+        for batch in upload["outstanding_batches"]:
+            lines.append(
+                f"  {batch['id'][:12]}  {batch['state']:<7} {batch['files']:>6} "
+                f"{batch['bytes']:>11}  {batch['repo']}"
+            )
+    return lines
+
+
 def render_summary(s: RunSummary) -> str:
     label = {0: "success", 3: "fatal error", 10: "partial success"}.get(s.exit_code, "")
     c = s.counts
@@ -151,6 +170,8 @@ def render_summary(s: RunSummary) -> str:
             )
     for e in s.excluded:
         lines.append(f"  excluded : {e['name']} ({e['reason']})")
+    if s.upload is not None:
+        lines.extend(_upload_table(s.upload))
     for w in s.warnings:
         lines.append(f"  warning  : {w}")
     if s.fatal_error:
@@ -318,6 +339,8 @@ def status_cmd(
             ),
         ]
     )
+    if report.upload is not None:
+        human += "\n" + "\n".join(_upload_table(report.upload))
     _emit(report, json_out, human)
 
 

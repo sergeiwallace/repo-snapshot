@@ -9,13 +9,13 @@ import shutil
 import tarfile
 import threading
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ._foundation import get_logger, trace
 from .config import SnapshotConfig, matches_any, path_glob_regex
 from .discovery import RepoCandidate
-from .secrets import BLOCKED, CLEAN, ERROR, SCRUBBED, ScanResult, scan_staged_repo, scrub_findings
+from .secrets import BLOCKED, ERROR, SCRUBBED, ScanResult, scan_staged_repo, scrub_staged_repo
 from .sync import AHEAD_LOCAL, SyncResult, git
 
 EXPORTED = "EXPORTED"
@@ -44,6 +44,7 @@ class ExportOutcome:
     zip_sha256: str | None = None
     error: str | None = None
     scan: ScanResult | None = None
+    exclude_globs: list[str] = field(default_factory=list)
 
 
 def exclusion_patterns(cfg: SnapshotConfig, repo: str):
@@ -53,7 +54,7 @@ def exclusion_patterns(cfg: SnapshotConfig, repo: str):
         *cfg.secret_scan.exclude_paths,
         *cfg.secret_scan.repo_exclude_paths.get(repo, []),
     ]
-    return [path_glob_regex(g) for g in globs]
+    return {g: path_glob_regex(g) for g in globs}
 
 
 def safe_relpath(name: str) -> str | None:
@@ -114,14 +115,17 @@ async def plan_export(repo: RepoCandidate, sync: SyncResult, cfg: SnapshotConfig
             raise ExportError(f"git ls-tree failed: {listing.err[:200]}")
     except ExportError as exc:
         return ExportOutcome(FAILED, error=str(exc))
-    pats = exclusion_patterns(cfg, repo.name)
+    pats = list(exclusion_patterns(cfg, repo.name).values())
     names = [n for n in listing.out.split("\x00") if n]
     kept = [n for n in names if not matches_any(pats, n)]
     return ExportOutcome(PLANNED, label, sha, date, subject, len(kept), len(names) - len(kept))
 
 
-def _materialize(tar_path: Path, tree: Path, pats, cancel: threading.Event) -> tuple[int, int, int]:
+def _materialize(
+    tar_path: Path, tree: Path, pats, cancel: threading.Event
+) -> tuple[int, int, int, set[str]]:
     files = excluded = raw = 0
+    matched_globs: set[str] = set()
     with tarfile.open(tar_path, "r:") as tf:
         for member in tf:
             if cancel.is_set():
@@ -129,7 +133,12 @@ def _materialize(tar_path: Path, tree: Path, pats, cancel: threading.Event) -> t
             if member.isdir():
                 continue
             rel = safe_relpath(member.name)
-            if not member.isfile() or rel is None or matches_any(pats, rel):
+            if not member.isfile() or rel is None:
+                excluded += 1
+                continue
+            hits = {glob for glob, pattern in pats.items() if pattern.fullmatch(rel)}
+            if hits:
+                matched_globs.update(hits)
                 excluded += 1
                 continue
             dest = tree / rel
@@ -143,7 +152,7 @@ def _materialize(tar_path: Path, tree: Path, pats, cancel: threading.Event) -> t
             dest.chmod(0o755 if member.mode & 0o111 else 0o644)
             files += 1
             raw += member.size
-    return files, excluded, raw
+    return files, excluded, raw, matched_globs
 
 
 def _write_zip(tree: Path, zip_path: Path) -> tuple[int, str]:
@@ -213,7 +222,7 @@ async def export_repo(
             )
         )
         try:
-            files, excluded, raw = await asyncio.wait_for(
+            files, excluded, raw, matched_globs = await asyncio.wait_for(
                 asyncio.shield(task), timeout=cfg.export.timeout_seconds
             )
         except TimeoutError as exc:
@@ -226,29 +235,13 @@ async def export_repo(
             tree, None, cfg.secret_scan, scanner_path=scanner_path, nice=nice, repo=repo.name
         )
         if scan.status == BLOCKED and cfg.secret_scan.on_finding == "scrub":
-            try:
-                edits = await asyncio.to_thread(scrub_findings, tree, scan.findings)
-            except OSError:
-                edits = None
-            if edits is not None:
-                recheck = await scan_staged_repo(
-                    tree,
-                    None,
-                    cfg.secret_scan,
-                    scanner_path=scanner_path,
-                    nice=nice,
-                    repo=repo.name,
-                )
-                if recheck.status == CLEAN:
-                    dropped, bytes_delta = edits
-                    files -= dropped
-                    excluded += dropped
-                    raw += bytes_delta
-                    scan = ScanResult(SCRUBBED, scan.findings, warning=recheck.warning)
-                elif recheck.status == BLOCKED:
-                    scan = recheck
-            if scan.status == BLOCKED:
-                scan.warning = f"{repo.name}: scrub did not clear the findings"
+            scan = await scrub_staged_repo(
+                tree, scan, cfg.secret_scan, scanner_path=scanner_path, nice=nice, repo=repo.name
+            )
+            if scan.status == SCRUBBED:
+                files -= scan.dropped_files
+                excluded += scan.dropped_files
+                raw += scan.bytes_delta
         if scan.status in (BLOCKED, ERROR):
             status = BLOCKED_SECRET if scan.status == BLOCKED else FAILED
             return ExportOutcome(status, label, sha, date, subject, error=scan.summary(), scan=scan)
@@ -263,8 +256,23 @@ async def export_repo(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tree), str(dest))
         trace(log, "exported", repo=repo.name, files=files, excluded=excluded, sha=sha)
+        export_globs = {
+            *cfg.export.exclude_paths,
+            *cfg.export.repo_exclude_paths.get(repo.name, []),
+        }
         return ExportOutcome(
-            EXPORTED, label, sha, date, subject, files, excluded, raw, zip_bytes, zip_sha, scan=scan
+            EXPORTED,
+            label,
+            sha,
+            date,
+            subject,
+            files,
+            excluded,
+            raw,
+            zip_bytes,
+            zip_sha,
+            scan=scan,
+            exclude_globs=sorted(export_globs & matched_globs),
         )
     except ExportError as exc:
         discard_repo_output(snap, repo.name)
