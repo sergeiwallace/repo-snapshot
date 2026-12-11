@@ -7,9 +7,10 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import __version__
+from .secrets import SecretFinding
 
 SCHEMA_VERSION = 1
 TOOL = "repo-snapshot"
@@ -31,6 +32,7 @@ class RepoResult(BaseModel):
     zip_bytes: int = 0
     zip_sha256: str | None = None
     secret_scan_status: str = "SKIPPED"
+    scrubbed_findings: list[SecretFinding] = Field(default_factory=list)
     duration_seconds: float = 0.0
     error: str | None = None
 

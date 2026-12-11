@@ -89,8 +89,12 @@ enabled = true
 required = true
 # Scanner executable name (resolved on PATH).
 tool = "gitleaks"
-# "fail_repo" excludes the offending repo and continues (exit 10); "fail_run" aborts the entire snapshot (exit 3).
+# "fail_repo" excludes the offending repo; "fail_run" aborts the entire snapshot.
+# "scrub" redacts flagged lines and drops flagged filenames, then exports only if a rescan clears.
 on_finding = "fail_repo"
+# Additional exclusions applied to both output formats before scanning.
+exclude_paths = []
+repo_exclude_paths = {}
 # Per-repo scan timeout in seconds.
 timeout_seconds = 120
 # Rule ids from one repo's own .gitleaks.toml that its scan may ignore (privacy rules only), one

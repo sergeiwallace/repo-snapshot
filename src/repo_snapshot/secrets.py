@@ -1,8 +1,7 @@
 """Two-layer secret pre-flight: filename guard (always on) plus a ``gitleaks`` content scan.
 
-Findings carry only the repo-relative file path and the rule id. Secret values are never
-read into a result, a log line or an exception message: ``gitleaks`` is run with
-``--redact`` and only the ``RuleID``/``File`` fields of its report are kept.
+Findings carry a repo-relative file path, rule id, and line metadata. ``gitleaks`` runs
+with ``--redact``; matched text is never copied into results or logs.
 """
 
 from __future__ import annotations
@@ -10,21 +9,24 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 import tomllib
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ._foundation import Redactor, run_cmd
+from ._foundation import run_cmd
 from .config import SecretScanConfig
 from .gitleaks_builtin_rules import BUILTIN_RULE_IDS
 
 CLEAN = "CLEAN"
 BLOCKED = "BLOCKED"
+SCRUBBED = "SCRUBBED"
 ERROR = "ERROR"
 SKIPPED = "SKIPPED"
 
@@ -49,6 +51,7 @@ class SecretFinding:
     layer: str  # "filename" or "gitleaks"
     line: int = 0
     line_hash: str = ""
+    end_line: int = 0
 
     def __str__(self) -> str:
         where = f"{self.file}:{self.line}" if self.line else self.file
@@ -70,7 +73,7 @@ def _flagged_line_hash(tree: Path, rel: str, line: int, cache: dict[str, list[st
         return ""
     if rel not in cache:
         try:
-            cache[rel] = (tree / rel).read_text("utf-8", errors="replace").split("\n")
+            cache[rel] = (tree / rel).read_bytes().decode("utf-8", "replace").split("\n")
         except OSError:
             cache[rel] = []
     lines = cache[rel]
@@ -123,6 +126,52 @@ def _tree_files(tree: Path):
             yield (Path(dirpath) / f).relative_to(tree).as_posix()
 
 
+def _finding_path(tree: Path, rel: str) -> Path | None:
+    relative = Path(rel)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    path = tree / relative
+    return path if path.is_file() and path.resolve() == tree.resolve() / relative else None
+
+
+def scrub_findings(tree: Path, findings: list[SecretFinding]) -> tuple[int, int] | None:
+    """Repair the private export tree; return dropped files and the change in raw bytes."""
+    by_file: dict[str, list[SecretFinding]] = {}
+    for finding in findings:
+        by_file.setdefault(finding.file, []).append(finding)
+
+    dropped = bytes_delta = 0
+    with tempfile.TemporaryDirectory(dir=tree.parent) as tmp:
+        replacement = Path(tmp) / "replacement"
+        for rel, entries in by_file.items():
+            path = _finding_path(tree, rel)
+            if path is None:
+                return None
+            if any(f.layer == "filename" for f in entries):
+                bytes_delta -= path.stat().st_size
+                path.unlink()
+                dropped += 1
+                continue
+
+            original = path.read_bytes()
+            lines = io.BytesIO(original).readlines()
+            for f in entries:
+                end = f.end_line or f.line
+                if not 1 <= f.line <= end <= len(lines) or not f.rule.isprintable():
+                    return None
+                placeholder = f"[SCRUBBED by repo-snapshot: {f.rule}]".encode()
+                for i in range(f.line - 1, end):
+                    ending = lines[i][len(lines[i].rstrip(b"\r\n")) :]
+                    lines[i] = placeholder + ending
+            scrubbed = b"".join(lines)
+            if scrubbed != original:
+                replacement.write_bytes(scrubbed)
+                replacement.chmod(stat.S_IMODE(path.stat().st_mode))
+                replacement.replace(path)
+                bytes_delta += len(scrubbed) - len(original)
+    return dropped, bytes_delta
+
+
 async def scan_staged_repo(
     tree: Path | None,
     zip_path: Path | None,
@@ -145,7 +194,7 @@ async def scan_staged_repo(
     if zip_path is not None and zip_path.is_file():
         with zipfile.ZipFile(zip_path) as zf:
             findings += filename_findings(zf.namelist())
-    if findings:
+    if findings and (cfg.on_finding != "scrub" or not cfg.enabled or scanner_path is None):
         return ScanResult(BLOCKED, sorted(set(findings), key=str))
 
     if not cfg.enabled:
@@ -182,13 +231,17 @@ async def scan_staged_repo(
             nice=nice,
         )
         if res.ok:
-            return ScanResult(CLEAN)
+            return (
+                ScanResult(BLOCKED, sorted(set(findings), key=str))
+                if findings
+                else ScanResult(CLEAN)
+            )
         raw: list = []
         if report.is_file():
             try:
                 parsed = json.loads(report.read_text(encoding="utf-8") or "[]")
                 raw = parsed if isinstance(parsed, list) else []
-            except (json.JSONDecodeError, OSError):
+            except (json.JSONDecodeError, UnicodeError, OSError):
                 raw = []
         allowed = {a.fingerprint for a in cfg.allow_fingerprints}
         listed = {r for s in cfg.skip_custom_rules if s.repo == repo for r in s.rules}
@@ -202,24 +255,25 @@ async def scan_staged_repo(
             with contextlib.suppress(ValueError):
                 rel = Path(rel).relative_to(tree).as_posix()
             rule = str(item.get("RuleID", "unknown"))
-            raw_line = item.get("StartLine", 0)
-            line = raw_line if isinstance(raw_line, int) and raw_line >= 1 else 0
-            digest = _flagged_line_hash(tree, rel, line, file_lines)
+            raw_line, raw_end = item.get("StartLine"), item.get("EndLine")
+            line = raw_line if type(raw_line) is int and raw_line >= 1 else 0
+            end_line = raw_end if type(raw_end) is int and raw_end >= line else 0
+            digest = (
+                _flagged_line_hash(tree, rel, line, file_lines) if _finding_path(tree, rel) else ""
+            )
             if digest and f"{repo}:{rel}:{rule}:{digest}" in allowed:
                 n_allowed += 1
             elif rule in skippable:
                 n_skipped += 1
             else:
-                findings.append(SecretFinding(rel, rule, "gitleaks", line, digest))
+                findings.append(SecretFinding(rel, rule, "gitleaks", line, digest, end_line))
         if findings:
             return ScanResult(BLOCKED, sorted(set(findings), key=str))
-        if raw:
+        if raw and n_allowed + n_skipped == len(raw):
             note = f"{repo or 'repo'}: {n_allowed} finding(s) allowed by fingerprint, "
             note += f"{n_skipped} skipped as custom privacy rules"
             return ScanResult(CLEAN, detail=note, warning=note)
-        why = (
-            "timed out" if res.timed_out else f"exit {res.returncode}: {Redactor()(res.err)[:200]}"
-        )
+        why = "timed out" if res.timed_out else f"exit {res.returncode}"
         return ScanResult(ERROR, detail=f"{cfg.tool} failed ({why})")
     finally:
         shutil.rmtree(report_dir, ignore_errors=True)

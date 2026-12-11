@@ -125,6 +125,12 @@ def _check_globs(values: Sequence[str]) -> list[str]:
     return list(values)
 
 
+def _check_repo_globs(values: dict[str, list[str]]) -> dict[str, list[str]]:
+    for globs in values.values():
+        _check_globs(globs)
+    return values
+
+
 # ---------------------------------------------------------------------------
 # models
 # ---------------------------------------------------------------------------
@@ -183,17 +189,8 @@ class ExportConfig(_Model):
     repo_exclude_paths: dict[str, list[str]] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=300, gt=0)
 
-    @field_validator("exclude_paths")
-    @classmethod
-    def _globs(cls, v: list[str]) -> list[str]:
-        return _check_globs(v)
-
-    @field_validator("repo_exclude_paths")
-    @classmethod
-    def _repo_globs(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
-        for globs in v.values():
-            _check_globs(globs)
-        return v
+    _globs = field_validator("exclude_paths")(_check_globs)
+    _repo_globs = field_validator("repo_exclude_paths")(_check_repo_globs)
 
 
 class AllowedFingerprint(_Model):
@@ -224,10 +221,15 @@ class SecretScanConfig(_Model):
     enabled: bool = True
     required: bool = True
     tool: str = "gitleaks"
-    on_finding: Literal["fail_repo", "fail_run"] = "fail_repo"
+    on_finding: Literal["fail_repo", "fail_run", "scrub"] = "fail_repo"
+    exclude_paths: list[str] = Field(default_factory=list)
+    repo_exclude_paths: dict[str, list[str]] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=120, gt=0)
     skip_custom_rules: list[SkippedRules] = Field(default_factory=list)
     allow_fingerprints: list[AllowedFingerprint] = Field(default_factory=list)
+
+    _globs = field_validator("exclude_paths")(_check_globs)
+    _repo_globs = field_validator("repo_exclude_paths")(_check_repo_globs)
 
 
 class RemoteConfig(_Model):
