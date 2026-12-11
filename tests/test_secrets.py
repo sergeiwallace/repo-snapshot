@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import zipfile
+
+import pytest
 
 from repo_snapshot.runner import RunRequest, snapshot_run
 
 SECRET_VALUE = "S3CR3T_VALUE_9f8e7d6c"
 LEAK = "FAKE_LEAK_ABCDEFGH12"
 KEEP_ENV = "[export]\nexclude_paths = []\n"  # disable path exclusions: the guard must stop it
+SCRUB = '[secret_scan]\non_finding = "scrub"\n'
 
 
 def all_text(sb) -> str:
@@ -23,6 +28,97 @@ def all_text(sb) -> str:
 
 def snapshot_dirs(sb):
     return [p for p in sb.projects_drive.iterdir() if p.name.startswith("snapshot-")]
+
+
+@pytest.mark.parametrize("emit_tree", [True, False])
+def test_given_content_and_filename_findings_when_scrubbed_then_only_clean_bytes_are_uploaded(
+    sandbox, emit_tree
+):
+    original = f"header\r\nkey = {LEAK}\r\nfooter"
+    expected = b"header\r\n[SCRUBBED by repo-snapshot: fake-leak]\r\nfooter"
+    source = sandbox.make_repo("scrubbable", {"notes.txt": original, ".env": SECRET_VALUE})
+    cfg = sandbox.load(KEEP_ENV + f"emit_browsable_tree = {str(emit_tree).lower()}\n" + SCRUB)
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    (result,) = summary.repos
+    assert (summary.exit_code, result.export_status, result.secret_scan_status) == (
+        0,
+        "EXPORTED",
+        "SCRUBBED",
+    )
+    (snap,) = snapshot_dirs(sandbox)
+    tree = snap / "repos" / "scrubbable"
+    if emit_tree:
+        assert (tree / "notes.txt").read_bytes() == expected
+        assert not (tree / ".env").exists()
+    else:
+        assert not tree.exists()
+    archive = snap / "zips" / "scrubbable.zip"
+    with zipfile.ZipFile(archive) as zf:
+        assert zf.namelist() == ["notes.txt"]
+        assert zf.read("notes.txt") == expected
+    assert (result.files, result.excluded_files, result.raw_bytes) == (1, 1, len(expected))
+    assert result.zip_bytes == archive.stat().st_size
+    assert result.zip_sha256 == hashlib.sha256(archive.read_bytes()).hexdigest()
+    manifest = json.loads((snap / "manifest.json").read_text())
+    (entry,) = manifest["repos"]
+    assert entry["secret_scan_status"] == "SCRUBBED"
+    assert {(f["file"], f["rule"], f["line_hash"]) for f in entry["scrubbed_findings"]} == {
+        (".env", "secret-filename:.env", ""),
+        ("notes.txt", "fake-leak", line_hash(f"key = {LEAK}")),
+    }
+    report = (snap / "MANIFEST.md").read_text()
+    assert "scrubbable: scrubbed" in report and "notes.txt:2" in report and ".env" in report
+    assert all(value not in all_text(sandbox) for value in (LEAK, SECRET_VALUE))
+    assert (source / "notes.txt").read_bytes() == original.encode()
+    assert (source / ".env").read_text() == SECRET_VALUE
+    rerun = snapshot_run(cfg, RunRequest(no_upload=True, output_dir=str(sandbox.root / "again")))
+    assert rerun.repos[0].zip_sha256 == result.zip_sha256
+
+
+@pytest.mark.parametrize("policy", ["scrub", "fail_repo"])
+def test_given_unresolved_finding_when_export_runs_then_no_blocked_artifact_is_uploaded(
+    sandbox, policy
+):
+    # The fake reports its first hit for each rule in a file. A second hit survives the scrub.
+    sandbox.make_repo("leaky", {"notes.txt": f"{LEAK}\n{LEAK}\n"})
+    sandbox.make_repo("clean")
+    cfg = sandbox.load(f'[secret_scan]\non_finding = "{policy}"\n')
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    clean, leaky = summary.repos
+    assert summary.exit_code == 10 and clean.export_status == "EXPORTED"
+    assert leaky.export_status == "BLOCKED_SECRET" and leaky.secret_scan_status == "BLOCKED"
+    assert f"notes.txt:{2 if policy == 'scrub' else 1}" in leaky.error
+    assert ("leaky: scrub did not clear the findings" in summary.warnings) == (policy == "scrub")
+    (snap,) = snapshot_dirs(sandbox)
+    assert not (snap / "zips" / "leaky.zip").exists()
+    assert not (snap / "repos" / "leaky").exists()
+    assert LEAK not in all_text(sandbox)
+
+
+def test_given_scan_path_exclusions_when_exported_then_globs_filter_both_outputs(sandbox):
+    for name in ("first", "second"):
+        sandbox.make_repo(name, {"shared/example.txt": LEAK, "local.txt": "example", "keep": "ok"})
+    cfg = sandbox.load(
+        '[secret_scan]\nexclude_paths = ["shared/**"]\nrepo_exclude_paths = { first = ["local.txt"] }\n'
+    )
+
+    summary = snapshot_run(cfg, RunRequest())
+
+    assert summary.exit_code == 0
+    (snap,) = snapshot_dirs(sandbox)
+    for result, expected in zip(summary.repos, (["keep"], ["keep", "local.txt"]), strict=True):
+        tree = snap / "repos" / result.name
+        assert (
+            sorted(p.relative_to(tree).as_posix() for p in tree.rglob("*") if p.is_file())
+            == expected
+        )
+        with zipfile.ZipFile(snap / "zips" / f"{result.name}.zip") as zf:
+            assert zf.namelist() == expected
+        assert result.excluded_files == 3 - len(expected)
 
 
 def test_given_tracked_env_file_when_fail_repo_then_that_repo_is_dropped_others_upload_exit_10(

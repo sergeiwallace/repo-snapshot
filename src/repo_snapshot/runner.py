@@ -40,7 +40,7 @@ from ._foundation import (
 )
 from .config import SnapshotConfig
 from .discovery import DiscoveryResult, RepoCandidate, discover_repos
-from .export import EXPORTED, FAILED, discard_repo_output, export_repo, plan_export
+from .export import BLOCKED_SECRET, EXPORTED, FAILED, export_repo, plan_export
 from .manifest import (
     ManifestInput,
     RepoResult,
@@ -51,11 +51,10 @@ from .manifest import (
 )
 from .remote import PromoteResult, Rclone, promote_and_archive
 from .retention import RetentionResult, apply_retention, snapshot_regex
-from .secrets import BLOCKED, ERROR, scan_staged_repo
+from .secrets import SCRUBBED
 from .sync import NEEDS_ATTENTION, SyncResult, sync_repo
 
 log = get_logger("runner")
-BLOCKED_SECRET = "BLOCKED_SECRET"
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +286,9 @@ async def _process_repo(
                     outcome = await plan_export(cand, sync, cfg)
                 else:
                     assert staging is not None
-                    outcome = await export_repo(cand, sync, cfg, staging, nice=nice)
+                    outcome = await export_repo(
+                        cand, sync, cfg, staging, nice=nice, scanner_path=scanner
+                    )
                 result.export_status = outcome.status
                 result.export_ref = outcome.ref_label
                 result.commit_sha, result.commit_date = outcome.commit_sha, outcome.commit_date
@@ -295,30 +296,16 @@ async def _process_repo(
                 result.files, result.excluded_files = outcome.files, outcome.excluded_files
                 result.raw_bytes, result.zip_bytes = outcome.raw_bytes, outcome.zip_bytes
                 result.zip_sha256, result.error = outcome.zip_sha256, outcome.error
-                if outcome.status == EXPORTED:
-                    assert staging is not None
-                    snap = staging / "snapshot"
-                    scan = await scan_staged_repo(
-                        snap / "repos" / cand.name if cfg.export.emit_browsable_tree else None,
-                        snap / "zips" / f"{cand.name}.zip" if cfg.export.emit_zips else None,
-                        cfg.secret_scan,
-                        scanner_path=scanner,
-                        nice=nice,
-                        repo=cand.name,
-                    )
+                if (scan := outcome.scan) is not None:
                     result.secret_scan_status = scan.status
                     if scan.warning:
                         warnings.append(scan.warning)
-                    if scan.status in (BLOCKED, ERROR):
-                        discard_repo_output(snap, cand.name)
-                        result.export_status = BLOCKED_SECRET if scan.status == BLOCKED else FAILED
-                        result.error = scan.summary()
-                        result.zip_sha256 = None
-                        result.files = result.excluded_files = result.raw_bytes = 0
-                        result.zip_bytes = 0
-                        if scan.status == BLOCKED and cfg.secret_scan.on_finding == "fail_run":
-                            abort.set()
-                elif outcome.status == FAILED:
+                    if scan.status == SCRUBBED:
+                        result.scrubbed_findings = scan.findings
+                        warnings.extend(f"{cand.name}: scrubbed {f}" for f in scan.findings)
+                if outcome.status == BLOCKED_SECRET and cfg.secret_scan.on_finding == "fail_run":
+                    abort.set()
+                if outcome.status == FAILED:
                     log.warning("export_failed", error=outcome.error)
             except Exception as exc:  # worker boundary: never take down sibling repos
                 result.export_status = (

@@ -10,7 +10,7 @@ Each run, in parallel and per repository:
    never touched, only reported),
 2. exports committed content with `git archive` as `zips/<repo>.zip` plus a browsable
    `repos/<repo>/` tree with identical contents and a SHA-256 for every zip,
-3. blocks any repo that contains secret-looking filenames or a `gitleaks` finding before upload,
+3. checks staged content for secret-looking filenames and `gitleaks` findings before upload,
 4. promotes the new snapshot, archives the previous one and applies daily/weekly/monthly
    retention.
 
@@ -53,7 +53,7 @@ rclone), and [`gitleaks`](https://github.com/gitleaks/gitleaks) (required by def
 `secret_scan.required = false` to fall back to the filename guard only). A blocked repo's error
 lists each finding as `rule in file:line (line hash H)`; after reviewing it with `gitleaks --redact`, list it under
 `[[secret_scan.allow_fingerprints]]` as `<repo>:<file>:<rule>:<H>` with a reason (H is a truncated SHA-256 of the flagged line, so the allowance follows the line when edits above it move it, and lapses when the line changes), or skip a rule
-from that repo's own `.gitleaks.toml` with a `[[secret_scan.skip_custom_rules]]` table (`repo`, `rules`, `reason`). Built-in rules always block: a built-in id (gitleaks 8.30.1 list) in the skip list is refused at load, even if the repo redefines it.
+from that repo's own `.gitleaks.toml` with a `[[secret_scan.skip_custom_rules]]` table (`repo`, `rules`, `reason`). The custom-rule skip list refuses built-in rule IDs (gitleaks 8.30.1 list), even if a repo redefines them.
 
 ## Install
 
@@ -98,6 +98,24 @@ Unknown keys are errors. See `config/repo-snapshot.template.toml` for every sett
 Repository selection is fail-closed: `exclude_repos` globs and symlinks are rejected before any
 Git read, `allowed_remote_owners` and `denied_remote_patterns` filter on the origin URL, and
 `include_repos` only bypasses the owner allowlist.
+
+To keep repositories in the snapshot when their findings can be removed, run
+`repo-snapshot run --set secret_scan.on_finding=scrub` or save these settings in your config.
+
+```toml
+[secret_scan]
+on_finding = "scrub"
+exclude_paths = ["**/private/**"]
+repo_exclude_paths = { myrepo = ["tests/sensitive-fixtures/**"] }
+```
+
+Both exclusion settings are optional. They add repo-relative globs to the `[export]` exclusions
+and filter both output formats before scanning. In `scrub` mode, flagged lines in the staged
+copy become `[SCRUBBED by repo-snapshot: <rule>]` with line counts preserved, and files flagged
+by name are omitted. The repo is exported with status `SCRUBBED` in `secret_scan_status` after
+a clean rescan. The manifest lists what was scrubbed using paths, rules and line hashes.
+Unresolved findings still block the repo. The default `fail_repo` policy drops a repo on its
+first blocking finding, and `fail_run` aborts the snapshot.
 
 ## Logs
 

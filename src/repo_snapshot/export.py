@@ -15,11 +15,13 @@ from pathlib import Path
 from ._foundation import get_logger, trace
 from .config import SnapshotConfig, matches_any, path_glob_regex
 from .discovery import RepoCandidate
+from .secrets import BLOCKED, CLEAN, ERROR, SCRUBBED, ScanResult, scan_staged_repo, scrub_findings
 from .sync import AHEAD_LOCAL, SyncResult, git
 
 EXPORTED = "EXPORTED"
 FAILED = "FAILED"
 PLANNED = "PLANNED"
+BLOCKED_SECRET = "BLOCKED_SECRET"
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 log = get_logger("export")
 
@@ -41,10 +43,16 @@ class ExportOutcome:
     zip_bytes: int = 0
     zip_sha256: str | None = None
     error: str | None = None
+    scan: ScanResult | None = None
 
 
 def exclusion_patterns(cfg: SnapshotConfig, repo: str):
-    globs = [*cfg.export.exclude_paths, *cfg.export.repo_exclude_paths.get(repo, [])]
+    globs = [
+        *cfg.export.exclude_paths,
+        *cfg.export.repo_exclude_paths.get(repo, []),
+        *cfg.secret_scan.exclude_paths,
+        *cfg.secret_scan.repo_exclude_paths.get(repo, []),
+    ]
     return [path_glob_regex(g) for g in globs]
 
 
@@ -170,6 +178,7 @@ async def export_repo(
     staging: Path,
     *,
     nice: int = 0,
+    scanner_path: str | None = None,
 ) -> ExportOutcome:
     """Export ``repo`` into ``staging/snapshot/{zips,repos}``; stage nothing on failure.
 
@@ -213,6 +222,37 @@ async def export_repo(
             raise ExportError("export timed out") from exc
         tar_path.unlink(missing_ok=True)
 
+        scan = await scan_staged_repo(
+            tree, None, cfg.secret_scan, scanner_path=scanner_path, nice=nice, repo=repo.name
+        )
+        if scan.status == BLOCKED and cfg.secret_scan.on_finding == "scrub":
+            try:
+                edits = await asyncio.to_thread(scrub_findings, tree, scan.findings)
+            except OSError:
+                edits = None
+            if edits is not None:
+                recheck = await scan_staged_repo(
+                    tree,
+                    None,
+                    cfg.secret_scan,
+                    scanner_path=scanner_path,
+                    nice=nice,
+                    repo=repo.name,
+                )
+                if recheck.status == CLEAN:
+                    dropped, bytes_delta = edits
+                    files -= dropped
+                    excluded += dropped
+                    raw += bytes_delta
+                    scan = ScanResult(SCRUBBED, scan.findings, warning=recheck.warning)
+                elif recheck.status == BLOCKED:
+                    scan = recheck
+            if scan.status == BLOCKED:
+                scan.warning = f"{repo.name}: scrub did not clear the findings"
+        if scan.status in (BLOCKED, ERROR):
+            status = BLOCKED_SECRET if scan.status == BLOCKED else FAILED
+            return ExportOutcome(status, label, sha, date, subject, error=scan.summary(), scan=scan)
+
         zip_bytes, zip_sha = 0, None
         if cfg.export.emit_zips:
             zip_bytes, zip_sha = await asyncio.to_thread(
@@ -224,7 +264,7 @@ async def export_repo(
             shutil.move(str(tree), str(dest))
         trace(log, "exported", repo=repo.name, files=files, excluded=excluded, sha=sha)
         return ExportOutcome(
-            EXPORTED, label, sha, date, subject, files, excluded, raw, zip_bytes, zip_sha
+            EXPORTED, label, sha, date, subject, files, excluded, raw, zip_bytes, zip_sha, scan=scan
         )
     except ExportError as exc:
         discard_repo_output(snap, repo.name)
