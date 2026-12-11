@@ -83,7 +83,7 @@ def test_given_seeded_drive_when_run_completes_then_promote_archive_pointer_and_
     assert not (drive / ".staging-snapshot-20250101-000000").exists()
     pointer = (drive / "LATEST_SNAPSHOT.md").read_text()
     assert new in pointer and "How to Use This Snapshot" in pointer
-    # remote call order: archive the previous folder, rename it to the new name, sync into it
+    # Archive the previous folder and move it before copying batches into it.
     calls = [
         (c[0], c[1:3])
         for c in sandbox.rclone_calls()
@@ -94,7 +94,8 @@ def test_given_seeded_drive_when_run_completes_then_promote_archive_pointer_and_
         "Archive/snapshots/snapshot-20261201-221000"
     )
     assert verbs[1] == "moveto" and calls[1][1][1].endswith(f"/{new}")
-    assert verbs[2] == "sync" and calls[2][1][1].endswith(f"/{new}")
+    assert verbs[2] == "copy" and calls[2][1][1].endswith(f"/{new}")
+    assert "--files-from-raw" in sandbox.calls_of("copy")[1]
     purged = {args[0].rsplit("/", 1)[1] for v, args in calls if v == "purge"}
     assert purged == EXPECTED_PRUNED | {".staging-snapshot-20250101-000000"}
     assert all(
@@ -171,7 +172,7 @@ def test_given_pointer_write_fails_after_promotion_when_run_then_snapshot_is_liv
     sandbox, monkeypatch
 ):
     sandbox.make_repo("r")
-    monkeypatch.setenv("FAKE_RCLONE_FAIL", "rcat:expired")
+    monkeypatch.setenv("FAKE_RCLONE_FAIL", "pointer:expired")
 
     summary = snapshot_run(sandbox.load(), RunRequest())
 

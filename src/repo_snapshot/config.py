@@ -12,11 +12,12 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
+from datetime import date
 from importlib import resources
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ._foundation import ConfigError, xdg_config_home, xdg_state_home
 from .gitleaks_builtin_rules import BUILTIN_RULE_IDS, GITLEAKS_BUILTIN_VERSION
@@ -198,6 +199,16 @@ class AllowedFingerprint(_Model):
         pattern=r"^[^\s:*?\[\]]+:[^\s/*?\[\]][^\s*?\[\]]*:[^\s:*?\[\]]+:[0-9a-f]{12}$"
     )
     reason: str = Field(min_length=5)
+    reviewer: str = ""
+    reviewed_on: str = Field(default="", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$")
+
+    @model_validator(mode="after")
+    def _review_metadata(self) -> Self:
+        if bool(self.reviewer.strip()) != bool(self.reviewed_on):
+            raise ValueError("reviewer and reviewed_on must be supplied together")
+        if self.reviewed_on:
+            date.fromisoformat(self.reviewed_on)
+        return self
 
 
 class SkippedRules(_Model):
@@ -247,7 +258,23 @@ class RemoteConfig(_Model):
     retries: int = Field(default=3, ge=0)
     low_level_retries: int = Field(default=10, ge=0)
     upload_timeout_seconds: float = Field(default=1800, gt=0)
+    batch_max_files: int = Field(default=250, ge=1)
+    batch_max_bytes: int = Field(default=256 * 2**20, ge=1)
+    batch_timeout_seconds: float = Field(default=300, gt=0)
+    batch_parallelism: int = Field(default=1, ge=1)
+    batch_adaptive: bool = True
+    batch_min_files: int = Field(default=1, ge=1)
+    batch_min_bytes: int = Field(default=1, ge=1)
+    batch_retries: int = Field(default=2, ge=0)
     bwlimit: str = ""
+
+    @model_validator(mode="after")
+    def _batch_limits(self) -> Self:
+        if self.batch_min_files > self.batch_max_files:
+            raise ValueError("batch_min_files must be at most batch_max_files")
+        if self.batch_min_bytes > self.batch_max_bytes:
+            raise ValueError("batch_min_bytes must be at most batch_max_bytes")
+        return self
 
     @field_validator("remote_name")
     @classmethod

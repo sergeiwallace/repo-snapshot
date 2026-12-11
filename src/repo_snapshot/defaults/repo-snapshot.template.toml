@@ -59,6 +59,7 @@ staging_root = ""
 # Minimum local free disk space (MiB) required before staging begins.
 min_local_free_mib = 2048
 # Path globs stripped from both zips and browsable trees (in addition to git-tracked-only archive).
+# Optional bulky render exclusion: add "docs/evidence/**/*.png" to this list.
 exclude_paths = [
   ".git/**",
   ".venv/**",
@@ -90,7 +91,7 @@ required = true
 # Scanner executable name (resolved on PATH).
 tool = "gitleaks"
 # "fail_repo" excludes the offending repo; "fail_run" aborts the entire snapshot.
-# "scrub" redacts flagged lines and drops flagged filenames, then exports only if a rescan clears.
+# "scrub" redacts flagged lines and can omit files whose findings persist. It requires a clean rescan.
 on_finding = "fail_repo"
 # Additional exclusions applied to both output formats before scanning.
 exclude_paths = []
@@ -106,13 +107,16 @@ timeout_seconds = 120
 # repo = "myrepo"
 # rules = ["myrepo-absolute-home-path"]
 # reason = "the repo's own public-export privacy rule; the snapshot destination is private"
-# Reviewed findings, one table each, with a reason. The fingerprint is <repo>:<file>:<rule>:<line hash>,
+# Reviewed findings, one table each, with a reason, reviewer, and review date.
+# The fingerprint is <repo>:<file>:<rule>:<line hash>,
 # the hash being the 12 hex digits a blocked repo's error prints as "line hash" (SHA-256 of the
-# flagged line, ends trimmed). The file is repo-relative, no globs. The allowance follows the line
+# flagged line or multiline span, ends trimmed). Use a repo-relative literal path. The allowance follows the line
 # when it moves; a changed line, or a new hit in the same file, still blocks.
 # [[secret_scan.allow_fingerprints]]
 # fingerprint = "myrepo:tests/fixtures/sample.json:generic-api-key:<12 hex digits from the error>"
 # reason = "synthetic token in a test fixture, reviewed with gitleaks --redact"
+# reviewer = "Name of the reviewer"
+# reviewed_on = "2026-12-11"
 
 [remote]
 # Transport backend (v1 supports "rclone").
@@ -136,6 +140,17 @@ tpslimit = 8
 retries = 3
 low_level_retries = 10
 upload_timeout_seconds = 1800
+# Local-to-remote upload limits. A file larger than the byte limit uploads alone.
+batch_max_files = 250
+batch_max_bytes = 268435456
+batch_timeout_seconds = 300
+batch_parallelism = 1
+# Split a timed-out batch and reduce the limits. Fast batches can grow to the configured maxima.
+batch_adaptive = true
+batch_min_files = 1
+batch_min_bytes = 1
+# Additional attempts per batch per invocation.
+batch_retries = 2
 # Optional bandwidth cap (empty = unlimited, e.g. "20M").
 bwlimit = ""
 

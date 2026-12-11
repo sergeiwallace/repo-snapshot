@@ -28,6 +28,7 @@ class RepoResult(BaseModel):
     latest_subject: str = ""
     files: int = 0
     excluded_files: int = 0
+    export_exclude_paths: list[str] = Field(default_factory=list)
     raw_bytes: int = 0
     zip_bytes: int = 0
     zip_sha256: str | None = None
@@ -114,6 +115,14 @@ def render_manifest_md(m: ManifestInput, *, include_tree: bool = True) -> str:
             f"| {_cell(r.remote_url)} | {_cell(r.latest_subject)} | {r.zip_sha256 or ''} "
             f"| {r.sync_status} |"
         )
+    filtered = [r for r in ok if r.export_exclude_paths]
+    if filtered:
+        lines += ["", "## Export path exclusions", ""]
+        for r in filtered:
+            lines.append(
+                f"- {_cell(r.name)}: {_cell(', '.join(r.export_exclude_paths))} "
+                f"({r.excluded_files} total files excluded)"
+            )
     if bad or m.excluded or m.warnings:
         lines += ["", "## Skipped, failed and warnings", ""]
         for r in sorted(bad, key=lambda x: x.name):
