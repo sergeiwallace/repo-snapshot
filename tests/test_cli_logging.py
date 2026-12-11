@@ -171,20 +171,21 @@ def test_given_old_logs_when_pruned_then_oldest_indexed_files_go_and_newest_is_k
     cfg = sandbox.write_config(
         '[logging.retention]\nmax_total_size = "1B"\nkeep_newest = 1\ncheck_frequency = "1 week"\n'
     )
-    for _ in range(3):
-        sandbox.cli("run", "--config", str(cfg), "--skip-sync")
-        time.sleep(1.1)  # distinct second-resolution timestamps in the file names
-    before = logs_in(sandbox)
-    assert len(before) == 3
+    runs = [
+        sandbox.cli("run", "--config", str(cfg), "--skip-sync", "--json", check=True)
+        for _ in range(3)
+    ]
+    logs = [Path(json.loads(run.stdout)["log_path"]) for run in runs]
+    assert set(logs_in(sandbox)) == set(logs) and len(logs) == 3
 
     dry = sandbox.cli("logs", "prune", "--config", str(cfg), "--dry-run")
     assert len(logs_in(sandbox)) == 3 and "would delete" in dry.stdout
     res = sandbox.cli("logs", "prune", "--config", str(cfg))
 
     after = logs_in(sandbox)
-    assert res.returncode == 0 and after == before[-1:]
+    assert res.returncode == 0 and after == logs[-1:]
     latest = sandbox.cli("logs", "path", "--config", str(cfg), "--latest")
-    assert latest.stdout.strip() == str(before[-1])
+    assert latest.stdout.strip() == str(logs[-1])
 
 
 def test_given_status_and_doctor_when_run_then_report_json_with_expected_fields(sandbox):
