@@ -71,7 +71,9 @@ def remote_url_of(repo: Path, remote: str) -> str:
     return redact_url(res.out) if res.ok else ""
 
 
-def discover_repos(cfg: SnapshotConfig, *, only: list[str] | None = None) -> DiscoveryResult:
+def discover_repos(
+    cfg: SnapshotConfig, *, only: list[str] | None = None, tier: int | None = None
+) -> DiscoveryResult:
     """Return the personal repos to process and every directory that was excluded and why.
 
     Exclusion globs and symlink checks run on the directory name alone, before any Git
@@ -84,7 +86,11 @@ def discover_repos(cfg: SnapshotConfig, *, only: list[str] | None = None) -> Dis
         raise RunFatal(f"projects_dir does not exist or is not a directory: {root}")
     src = cfg.source
     exclude = [path_glob_regex(g) for g in src.exclude_repos]
+    selection_exclude = [path_glob_regex(g) for g in src.exclude]
     include = set(src.include_repos)
+    selection_include = set(src.include)
+    priority = src.priority_order()
+    unlisted = len(src.priority) + 1
     wanted = set(only) if only else None
     result = DiscoveryResult()
 
@@ -99,6 +105,19 @@ def discover_repos(cfg: SnapshotConfig, *, only: list[str] | None = None) -> Dis
             continue
         if src.discovery_mode == "explicit" and name not in include:
             result.excluded.append(ExcludedRepo(name, "not in include_repos (explicit mode)"))
+            continue
+        if selection_include and name not in selection_include:
+            result.excluded.append(ExcludedRepo(name, "not in source.include"))
+            continue
+        if matches_any(selection_exclude, name):
+            result.excluded.append(ExcludedRepo(name, "matches source.exclude"))
+            continue
+        if src.unlisted == "skip" and name not in priority:
+            result.excluded.append(ExcludedRepo(name, "unlisted in source.priority"))
+            continue
+        if tier is not None and priority.get(name, (unlisted, 0))[0] != tier:
+            if wanted is not None:
+                result.excluded.append(ExcludedRepo(name, "outside requested priority tier"))
             continue
         if matches_any(exclude, name):
             result.excluded.append(ExcludedRepo(name, "matches exclude_repos"))
@@ -127,4 +146,5 @@ def discover_repos(cfg: SnapshotConfig, *, only: list[str] | None = None) -> Dis
         for name in missing:
             if not any(e.name == name for e in result.excluded):
                 result.excluded.append(ExcludedRepo(name, "requested repo not found", policy=False))
+    result.repos.sort(key=lambda repo: priority.get(repo.name, (unlisted, 0)))
     return result

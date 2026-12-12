@@ -6,11 +6,17 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
 from . import __version__
+from ._foundation import atomic_write_text
 from .secrets import SecretFinding
+
+if TYPE_CHECKING:
+    from .config import SnapshotConfig
 
 SCHEMA_VERSION = 1
 TOOL = "repo-snapshot"
@@ -178,6 +184,23 @@ def render_marker(snapshot_name: str, created: datetime) -> str:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def write_snapshot_metadata(cfg: SnapshotConfig, snapshot: Path, manifest: ManifestInput) -> None:
+    include_tree = cfg.export.emit_browsable_tree
+    snapshot.mkdir(parents=True, exist_ok=True)
+    documents = {
+        cfg.retention.managed_marker: render_marker(
+            manifest.snapshot_name, manifest.created_at_utc
+        ),
+        "MANIFEST.md": render_manifest_md(manifest, include_tree=include_tree),
+    }
+    if cfg.export.emit_json_manifest:
+        documents["manifest.json"] = render_manifest_json(manifest, include_tree=include_tree)
+    for name, text in documents.items():
+        path = snapshot / name
+        if not path.is_file() or path.read_text("utf-8") != text:
+            atomic_write_text(path, text, mode=0o644)
 
 
 def render_latest_pointer(

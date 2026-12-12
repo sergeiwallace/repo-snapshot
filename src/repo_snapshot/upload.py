@@ -73,6 +73,13 @@ class UploadProgress(BaseModel):
             "bytes_total": sum(b.bytes for b in self.batches.values()),
         }
 
+    @classmethod
+    def load(cls, state_dir: Path, snapshot_name: str) -> UploadProgress | None:
+        path = state_dir / "uploads" / f"{snapshot_name}.json"
+        if path.is_file():
+            return cls.model_validate_json(path.read_bytes())
+        return None
+
     def save(self, state_dir: Path) -> None:
         doc = self.model_dump()
         doc["outstanding"] = self.outstanding
@@ -200,9 +207,16 @@ def upload_batches(
     previous = progress.batches
     progress.batches = {}
     queue: deque[tuple[Batch, bool]] = deque()
+    priority = rc.cfg.source.priority_order()
+    unlisted = len(rc.cfg.source.priority) + 1
     for group, paths in sorted(
         groups.items(),
-        key=lambda item: (item[0] == _METADATA, sum(entries[p][0] for p in item[1]), item[0]),
+        key=lambda item: (
+            item[0] == _METADATA,
+            priority.get(item[0], (unlisted, 0)),
+            sum(entries[p][0] for p in item[1]),
+            item[0],
+        ),
     ):
         remaining = set(paths)
         for saved in previous.values():
@@ -284,14 +298,10 @@ def upload_batches(
     progress.save(state_dir)
     started = time.monotonic()
     sent = 0
-    with ThreadPoolExecutor(max_workers=cfg.batch_parallelism) as pool:
+    with ThreadPoolExecutor(max_workers=rc.batch_slots) as pool:
         running = {}
         while queue or running:
-            while (
-                queue
-                and len(running) < cfg.batch_parallelism
-                and (stop is None or not stop.is_set())
-            ):
+            while queue and len(running) < rc.batch_slots and (stop is None or not stop.is_set()):
                 busy = {batch.group for batch, _ in running.values()}
                 ready = next(
                     (n for n, (batch, _) in enumerate(queue) if batch.group not in busy), None

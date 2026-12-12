@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
 from ._foundation import EXIT_CONFIG, EXIT_FATAL, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE, ConfigError
@@ -44,6 +44,7 @@ ALL_TOOLS = (
 class RunArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repos: list[str] | None = None
+    tier: int | None = Field(default=None, ge=1)
     skip_sync: bool = False
     skip_archive: bool = False
     dry_run: bool = False
@@ -53,6 +54,7 @@ class RunArgs(BaseModel):
 class SyncArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repos: list[str] | None = None
+    tier: int | None = Field(default=None, ge=1)
     dry_run: bool = False
     config_path: str | None = None
 
@@ -83,7 +85,11 @@ def _run(cfg: SnapshotConfig, a: RunArgs):
     return snapshot_run(
         cfg,
         RunRequest(
-            repos=a.repos, skip_sync=a.skip_sync, skip_archive=a.skip_archive, dry_run=a.dry_run
+            repos=a.repos,
+            tier=a.tier,
+            skip_sync=a.skip_sync,
+            skip_archive=a.skip_archive,
+            dry_run=a.dry_run,
         ),
     )
 
@@ -102,7 +108,7 @@ TOOL_DEFS: dict[str, ToolDef] = {
         "snapshot_sync",
         "Safely fast-forward clean local repos and report each repo's status; exports nothing.",
         SyncArgs,
-        lambda c, a: snapshot_sync(c, SyncRequest(repos=a.repos, dry_run=a.dry_run)),
+        lambda c, a: snapshot_sync(c, SyncRequest(repos=a.repos, tier=a.tier, dry_run=a.dry_run)),
         False,
         False,
         False,
@@ -251,7 +257,7 @@ def policy_document(cfg: SnapshotConfig) -> dict[str, Any]:
             "keep_monthly": cfg.retention.keep_monthly,
             "min_keep_snapshots": cfg.retention.min_keep_snapshots,
         },
-        "max_workers": cfg.execution.max_workers,
+        "max_workers": cfg.execution.repo_parallelism,
     }
 
 
