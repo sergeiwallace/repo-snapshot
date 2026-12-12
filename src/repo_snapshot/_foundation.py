@@ -233,8 +233,10 @@ class Redactor:
 
 
 def redact_url(url: str) -> str:
-    """Drop ``user[:password]@`` credentials from a remote URL."""
-    return re.sub(r"(?<=://)[^/@\s]+@", "", url)
+    """Drop user information, query strings and fragments from a remote URL."""
+    if "://" not in url:
+        return url
+    return re.sub(r"(?<=://)[^/@\s]+@", "", re.split(r"[?#]", url, maxsplit=1)[0])
 
 
 # ---------------------------------------------------------------------------

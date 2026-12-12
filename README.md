@@ -26,7 +26,8 @@ name. The uploader removes obsolete paths and runs `rclone copy --checksum` on e
 unchanged files and deterministic repo zips keep their remote copies. With `--skip-archive`,
 the uploader stages a separate snapshot and leaves the previous one in place.
 
-Smaller repos go first. Large repos split by file count and bytes. A timeout can split a batch
+Configured priority repos upload first. Unlisted uploads start with smaller repos. Large repos
+split by file count and bytes. A timeout can split a batch
 again, and the remaining batches continue. If any batch is still outstanding, the command
 exits non-zero and keeps the incomplete folder. Repeat the same command and repo selection
 with the same local state directory to resume. The run re-exports and re-scans current repo
@@ -74,6 +75,27 @@ Other commands: `sync`, `export [--no-upload --output-dir DIR]`, `archive [--dry
 `status`, `config show [--effective]`, `logs path [--latest]`, `logs prune`. Every command
 that reports results accepts `--json`.
 
+## Prioritized and distributed exports
+
+Use `source.priority` to set repo order and tiers, `source.include` and `source.exclude` to select
+repos, and `source.unlisted` to keep or skip repos without a priority. Use `--repos a,b,c` or
+`--tier N` to narrow a run further.
+
+Set `execution.repo_parallelism` for concurrent repo work and `remote.batch_parallelism` for
+concurrent uploads. The concurrent upload processes share the configured transfer and TPS budgets.
+For SSH and local workers, start with the [example config](config/repo-snapshot.example.toml).
+
+```bash
+repo-snapshot distribute plan -c snapshot.toml --tier 1
+repo-snapshot distribute run -c snapshot.toml
+repo-snapshot distribute status -c snapshot.toml
+repo-snapshot distribute merge -c snapshot.toml
+```
+
+The plan keeps each repo and its batches on one worker. Repeat `run` to resume incomplete shards.
+`merge` checks the worker ledgers before publishing one snapshot and its LATEST pointer.
+See the [distributed snapshots guide](docs/distributed-snapshots.md) for worker setup and recovery.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -81,7 +103,7 @@ that reports results accepts `--json`.
 | 0 | Everything synced, exported, scanned, uploaded and promoted |
 | 2 | Usage error |
 | 3 | Run-fatal: missing tool, drive auth or reachability, no disk, peer run active, nothing exported, upload or promotion failure, or a secret under `on_finding = "fail_run"` |
-| 10 | Partial success: a snapshot was promoted but at least one repo needs attention (dirty, diverged, locked, sync error, export failure, blocked secret) or housekeeping failed |
+| 10 | Partial success: at least one repo needs attention, housekeeping failed, or a distributed wave has unfinished shards |
 | 78 | Configuration error (unknown key, bad value, missing or malformed file) |
 
 A systemd unit should treat `10` as success-with-warnings (`SuccessExitStatus=0 10`).
@@ -91,7 +113,8 @@ A systemd unit should treat `10` as success-with-warnings (`SuccessExitStatus=0 
 Layers, lowest to highest precedence: packaged defaults, machine defaults (`[logging]` only),
 `~/.config/repo-snapshot/config.toml`, `--config PATH` or `REPO_SNAPSHOT_CONFIG`,
 `REPO_SNAPSHOT_SECTION__KEY` environment variables, then repeatable `--set section.key=value`.
-Unknown keys are errors. See `config/repo-snapshot.template.toml` for every setting.
+Unknown keys are errors. See the [default config](config/repo-snapshot.template.toml) and the
+[distribution example](config/repo-snapshot.example.toml) for settings.
 
 | `[remote]` setting | Default | Purpose |
 |---|---:|---|

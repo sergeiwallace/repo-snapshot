@@ -45,11 +45,9 @@ from .export import BLOCKED_SECRET, EXPORTED, FAILED, export_repo, plan_export
 from .manifest import (
     ManifestInput,
     RepoResult,
-    render_manifest_json,
-    render_manifest_md,
-    render_marker,
     sha256_text,
     totals,
+    write_snapshot_metadata,
 )
 from .remote import Rclone, completed_snapshots, plan_upload, promote_and_archive
 from .retention import RetentionResult, apply_retention
@@ -72,6 +70,7 @@ class _Req(BaseModel):
 
 class RunRequest(_Req):
     repos: list[str] | None = None
+    tier: int | None = Field(default=None, ge=1)
     skip_sync: bool = False
     skip_archive: bool = False
     dry_run: bool = False
@@ -82,6 +81,7 @@ class RunRequest(_Req):
 
 class SyncRequest(_Req):
     repos: list[str] | None = None
+    tier: int | None = Field(default=None, ge=1)
     dry_run: bool = False
 
 
@@ -361,7 +361,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
             "no fetch was performed (dry run, --skip-sync or sync disabled); "
             "sync statuses and exported commits reflect the last fetched remote refs"
         )
-    discovery = await asyncio.to_thread(discover_repos, cfg, only=req.repos)
+    discovery = await asyncio.to_thread(discover_repos, cfg, only=req.repos, tier=req.tier)
     summary.excluded = [{"name": e.name, "reason": e.reason} for e in discovery.excluded]
     log.info("discovered", repos=len(discovery.repos), excluded=len(discovery.excluded))
 
@@ -381,7 +381,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
             own_staging = True
         _check_disk(cfg, staging)
     try:
-        sem = asyncio.Semaphore(cfg.execution.max_workers)
+        sem = asyncio.Semaphore(cfg.execution.repo_parallelism)
         abort = asyncio.Event()
         outcomes = await asyncio.gather(
             *(
@@ -389,7 +389,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
                 for c in discovery.repos
             )
         )
-        summary.repos = sorted((r for r, _ in outcomes), key=lambda r: r.name)
+        summary.repos = [r for r, _ in outcomes]
         for _, warns in outcomes:
             for w in warns:
                 if w not in summary.warnings:
@@ -434,6 +434,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
                         req.mode,
                         archiving,
                         sorted(set(req.repos)) if req.repos is not None else None,
+                        *([req.tier] if req.tier is not None else []),
                     ]
                 )
             )
@@ -444,7 +445,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
                 now,
                 scope=scope,
                 archiving=archiving,
-                allow_legacy=req.repos is None,
+                allow_legacy=req.repos is None and req.tier is None,
             )
             name = upload.snapshot_name
             now = datetime.fromisoformat(upload.created_at)
@@ -459,14 +460,7 @@ async def _run_async(cfg: SnapshotConfig, req: RunRequest, summary: RunSummary) 
             [(e["name"], e["reason"]) for e in summary.excluded],
             list(summary.warnings),
         )
-        (snap / cfg.retention.managed_marker).write_text(render_marker(name, now), "utf-8")
-        (snap / "MANIFEST.md").write_text(
-            render_manifest_md(mi, include_tree=include_tree), "utf-8"
-        )
-        if cfg.export.emit_json_manifest:
-            (snap / "manifest.json").write_text(
-                render_manifest_json(mi, include_tree=include_tree), "utf-8"
-            )
+        write_snapshot_metadata(cfg, snap, mi)
         if req.output_dir and (req.no_upload or pre.rclone is None):
             summary.output_dir = str(snap)
             return
@@ -624,7 +618,7 @@ def snapshot_sync(
 ) -> RunSummary:
     return snapshot_run(
         cfg,
-        RunRequest(repos=req.repos, dry_run=req.dry_run, mode="sync"),
+        RunRequest(repos=req.repos, tier=req.tier, dry_run=req.dry_run, mode="sync"),
         run_id=run_id,
         log_path=log_path,
     )

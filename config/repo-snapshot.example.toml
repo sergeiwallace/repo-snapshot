@@ -1,0 +1,50 @@
+# Copy this example and replace the repo names, remote and SSH aliases.
+schema_version = 1
+
+[source]
+projects_dir = "~/projects"
+# Each entry is one tier. A string is a one-repo tier. Order within a tier is preserved.
+priority = [["workspace-tools", "app-api"], ["shared-library", "web-client"], "handbook"]
+# Only these repo names are eligible. Use [] to allow all repos passing discovery policy.
+include = ["workspace-tools", "app-api", "shared-library", "web-client", "handbook"]
+# Globs always exclude matching repo names, even if also listed in include or priority.
+exclude = ["scratch-*", "*-mirror"]
+# "after" schedules unlisted repos last. "skip" exports only named priority repos.
+unlisted = "after"
+
+[execution]
+# Concurrent repo jobs. If omitted, execution.max_workers applies.
+repo_parallelism = 3
+
+[remote]
+remote_name = "gdrive"
+root_path = "Projects"
+# Total concurrent file transfers and transactions per second for this invocation.
+transfers = 6
+tpslimit = 9
+# Limit concurrent batches and keep every batch within these file and byte budgets.
+batch_parallelism = 3
+batch_max_files = 250
+batch_max_bytes = 268435456
+
+[distribute]
+# Maximum time in seconds for a single worker request, including export and upload.
+worker_timeout_seconds = 14400
+
+[distribute.workers.coordinator]
+# Use "local" for the coordinator, or an SSH alias for a remote worker.
+ssh = "local"
+# Maximum concurrent repo shards assigned to this worker.
+max_jobs = 1
+# Allowed repo names for this worker. [] allows every repo passing discovery policy.
+repos = ["workspace-tools", "handbook"]
+
+[distribute.workers.builder-a]
+ssh = "snapshot-builder-a"
+max_jobs = 2
+repos = ["app-api", "shared-library"]
+
+[distribute.workers.builder-b]
+ssh = "snapshot-builder-b"
+max_jobs = 1
+repos = ["web-client", "handbook"]

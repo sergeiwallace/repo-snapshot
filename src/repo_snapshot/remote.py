@@ -42,9 +42,13 @@ class RemoteError(RunFatal):
 
 
 class Rclone:
-    def __init__(self, cfg: SnapshotConfig, binary: str = "rclone"):
+    def __init__(self, cfg: SnapshotConfig, binary: str = "rclone", *, job_slots: int = 1):
         self.cfg = cfg
         self.binary = binary
+        self.job_slots = job_slots
+        self.batch_slots = (
+            min(cfg.remote.batch_parallelism, cfg.remote.transfers) if job_slots == 1 else 1
+        )
         self._redact = Redactor()
 
     def path(self, sub: str = "") -> str:
@@ -54,12 +58,6 @@ class Rclone:
     def _tuning(self, *, batch: bool = False) -> list[str]:
         r = self.cfg.remote
         args = [
-            "--transfers",
-            str(r.transfers),
-            "--checkers",
-            str(r.checkers),
-            "--tpslimit",
-            f"{r.tpslimit:g}",
             "--retries",
             str(1 if batch else r.retries),
             "--low-level-retries",
@@ -73,9 +71,25 @@ class Rclone:
             args += ["--bwlimit", r.bwlimit]
         return args
 
-    def run(self, *args: str, timeout: float = 300, input_bytes: bytes | None = None) -> CmdResult:
+    def run(
+        self,
+        *args: str,
+        timeout: float = 300,
+        input_bytes: bytes | None = None,
+        batch: bool = False,
+    ) -> CmdResult:
         trace(log, "rclone", cmd=args[0], argc=len(args))
-        res = run_cmd_sync([self.binary, *args], timeout=timeout, input_bytes=input_bytes)
+        r = self.cfg.remote
+        slots = self.job_slots * (self.batch_slots if batch else 1)
+        budget = [
+            "--transfers",
+            str(r.transfers // slots),
+            "--checkers",
+            str(max(1, r.checkers // slots)),
+            "--tpslimit",
+            str(r.tpslimit / slots),
+        ]
+        res = run_cmd_sync([self.binary, *args, *budget], timeout=timeout, input_bytes=input_bytes)
         if res.ok:
             return res
         err = self._redact(res.err)
@@ -156,6 +170,7 @@ class Rclone:
             *self._tuning(batch=True),
             timeout=timeout,
             input_bytes=paths,
+            batch=True,
         )
 
     def batch_present(self, sub: str, files: list[str], size: int, *, timeout: float) -> bool:
@@ -168,7 +183,7 @@ class Rclone:
             paths = ("\n".join(files) + "\n").encode("utf-8")
             command = "size"
         try:
-            res = self.run(command, *args, timeout=timeout, input_bytes=paths)
+            res = self.run(command, *args, timeout=timeout, input_bytes=paths, batch=True)
         except RemoteError as exc:
             if exc.code in (3, 4) and not exc.auth:
                 return False
@@ -222,6 +237,15 @@ class Rclone:
 
     def write_text(self, sub: str, text: str) -> None:
         self.run("rcat", self.path(sub), input_bytes=text.encode("utf-8"))
+
+    def write_text_if_changed(self, sub: str, text: str) -> None:
+        try:
+            if self.cat(sub) == text:
+                return
+        except RemoteError as exc:
+            if exc.auth or exc.code not in (3, 4):
+                raise
+        self.write_text(sub, text)
 
 
 @dataclass
@@ -381,7 +405,7 @@ def promote_and_archive(
             # If interrupted, repeat reconciliation while the marker still guards the folder.
             progress.reconciled_paths = paths_digest
             progress.save(cfg.state_dir)
-        if r.batch_parallelism > 1:
+        if rc.batch_slots > 1:
             # Separate rclone processes must not race to create a common directory.
             remote_dirs = set(rc.lsf(target, dirs_only=True))
             for top in ("repos", "zips"):
@@ -390,9 +414,7 @@ def promote_and_archive(
         upload_batches(rc, snapshot_dir, target, progress, entries, required, stop)
         if stop is not None and stop.is_set():
             raise RemoteError("upload interrupted")
-        if target != final:
-            rc.moveto(target, final)
-        rc.delete_file(f"{final}/{SYNC_MARKER}")
+        finish_promotion(rc, target, final)
         progress.complete = True
         progress.save(cfg.state_dir)
     except RemoteError as exc:
@@ -402,7 +424,49 @@ def promote_and_archive(
             code=exc.code,
             timed_out=exc.timed_out,
         ) from exc
+    publish_snapshot(
+        rc,
+        result,
+        created,
+        repo_count,
+        total_bytes,
+        sha256_text((snapshot_dir / "manifest.json").read_text("utf-8")),
+        archiving=archiving,
+    )
+    return result
+
+
+def finish_promotion(rc: Rclone, target: str, final: str) -> None:
+    if target != final:
+        rc.moveto(target, final)
+    if SYNC_MARKER in rc.lsf(final, files_only=True):
+        rc.delete_file(f"{final}/{SYNC_MARKER}")
+
+
+def publish_snapshot(
+    rc: Rclone,
+    result: PromoteResult,
+    created: datetime,
+    repo_count: int,
+    total_bytes: int,
+    manifest_sha: str,
+    *,
+    archiving: bool,
+) -> None:
+    cfg = rc.cfg
+    r, ret = cfg.remote, cfg.retention
+    final = result.snapshot_name
     log.info("snapshot_promoted", snapshot=final, promotion=result.promotion)
+
+    if r.write_latest_pointer:
+        try:
+            rc.write_text_if_changed(
+                r.latest_pointer_filename,
+                render_latest_pointer(final, created, repo_count, manifest_sha),
+            )
+        except (RunFatal, OSError) as exc:
+            result.warnings.append(f"updating {r.latest_pointer_filename} failed: {exc}")
+            return
 
     if archiving:
         try:
@@ -414,16 +478,6 @@ def promote_and_archive(
                     result.moved_to_archive.append(name)
         except RunFatal as exc:
             result.warnings.append(f"archiving previous snapshots failed: {exc}")
-
-    if r.write_latest_pointer:
-        try:
-            manifest_sha = sha256_text((snapshot_dir / "manifest.json").read_text("utf-8"))
-            rc.write_text(
-                r.latest_pointer_filename,
-                render_latest_pointer(final, created, repo_count, manifest_sha),
-            )
-        except (RunFatal, OSError) as exc:
-            result.warnings.append(f"updating {r.latest_pointer_filename} failed: {exc}")
 
     try:
         _sweep_stale_staging(rc, cfg, created)
@@ -444,7 +498,6 @@ def promote_and_archive(
             result.warnings += result.retention.errors
         except RunFatal as exc:
             result.warnings.append(f"retention failed: {exc}")
-    return result
 
 
 def _archive_filters(cfg: SnapshotConfig) -> list[str]:

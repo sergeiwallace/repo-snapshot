@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shutil
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from textwrap import fill
 from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
@@ -18,6 +20,7 @@ import typer
 from . import __version__
 
 if TYPE_CHECKING:  # pragma: no cover
+    from . import distribute
     from ._foundation import LogSession
     from .config import SnapshotConfig
     from .runner import RunSummary
@@ -40,10 +43,16 @@ mcp_app = typer.Typer(
 plugin_app = typer.Typer(
     help="Generate client plugin files.", no_args_is_help=True, rich_markup_mode=None
 )
+distribute_app = typer.Typer(
+    help="Plan, run, inspect and merge snapshot shards.",
+    no_args_is_help=True,
+    rich_markup_mode=None,
+)
 app.add_typer(config_app, name="config")
 app.add_typer(logs_app, name="logs")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(plugin_app, name="plugin")
+app.add_typer(distribute_app, name="distribute")
 
 ConfigOpt = Annotated[
     Path | None, typer.Option("--config", "-c", help="Config file (or REPO_SNAPSHOT_CONFIG).")
@@ -57,7 +66,29 @@ QuietOpt = Annotated[bool, typer.Option("--quiet", "-q", help="Console warnings 
 DryRunOpt = Annotated[
     bool, typer.Option("--dry-run", "-n", help="Plan only; write nothing locally or remotely.")
 ]
-ReposOpt = Annotated[str | None, typer.Option("--repos", help="Comma-separated repo names.")]
+ReposOpt = Annotated[
+    str | None, typer.Option("--repos", help="Restrict work to these comma-separated repo names.")
+]
+TierOpt = Annotated[
+    int | None, typer.Option("--tier", min=1, help="Select one priority tier (starting at 1).")
+]
+RepoJobsOpt = Annotated[
+    int | None, typer.Option("--repo-parallelism", min=1, help="Maximum concurrent repositories.")
+]
+BatchJobsOpt = Annotated[
+    int | None,
+    typer.Option("--batch-parallelism", min=1, help="Maximum concurrent upload batches."),
+]
+
+
+def _job_overrides(
+    set_: list[str] | None, repo_jobs: int | None, batch_jobs: int | None = None
+) -> list[str]:
+    values = {"execution.repo_parallelism": repo_jobs, "remote.batch_parallelism": batch_jobs}
+    return [
+        *(set_ or []),
+        *(f"{key}={value}" for key, value in values.items() if value is not None),
+    ]
 
 
 def _version_cb(value: bool) -> None:
@@ -79,9 +110,12 @@ def _root(
 
 
 def _split(repos: str | None) -> list[str] | None:
-    if not repos:
+    if repos is None:
         return None
-    return [r.strip() for r in repos.split(",") if r.strip()]
+    names = [r.strip() for r in repos.split(",") if r.strip()]
+    if not names:
+        raise typer.BadParameter("provide at least one repository name", param_hint="--repos")
+    return names
 
 
 @contextlib.contextmanager
@@ -194,6 +228,9 @@ def run_cmd(
     config: ConfigOpt = None,
     set_: SetOpt = None,
     repos: ReposOpt = None,
+    tier: TierOpt = None,
+    repo_jobs: RepoJobsOpt = None,
+    batch_jobs: BatchJobsOpt = None,
     skip_sync: Annotated[
         bool, typer.Option("--skip-sync", help="Export without fetching.")
     ] = False,
@@ -208,11 +245,16 @@ def run_cmd(
     """Sync, export, scan, upload, promote, archive and prune."""
     from .runner import RunRequest, snapshot_run
 
-    with _session("run", config, set_, verbose, quiet, json_out) as (cfg, session):
+    overrides = _job_overrides(set_, repo_jobs, batch_jobs)
+    with _session("run", config, overrides, verbose, quiet, json_out) as (cfg, session):
         summary = snapshot_run(
             cfg,
             RunRequest(
-                repos=_split(repos), skip_sync=skip_sync, skip_archive=skip_archive, dry_run=dry_run
+                repos=_split(repos),
+                tier=tier,
+                skip_sync=skip_sync,
+                skip_archive=skip_archive,
+                dry_run=dry_run,
             ),
             run_id=session.run_id,
             log_path=str(session.path) if session.path else None,
@@ -225,6 +267,8 @@ def sync_cmd(
     config: ConfigOpt = None,
     set_: SetOpt = None,
     repos: ReposOpt = None,
+    tier: TierOpt = None,
+    repo_jobs: RepoJobsOpt = None,
     dry_run: DryRunOpt = False,
     json_out: JsonOpt = False,
     verbose: VerboseOpt = 0,
@@ -233,10 +277,13 @@ def sync_cmd(
     """Safely fast-forward clean local repos; export nothing."""
     from .runner import SyncRequest, snapshot_sync
 
-    with _session("sync", config, set_, verbose, quiet, json_out) as (cfg, session):
+    with _session("sync", config, _job_overrides(set_, repo_jobs), verbose, quiet, json_out) as (
+        cfg,
+        session,
+    ):
         summary = snapshot_sync(
             cfg,
-            SyncRequest(repos=_split(repos), dry_run=dry_run),
+            SyncRequest(repos=_split(repos), tier=tier, dry_run=dry_run),
             run_id=session.run_id,
             log_path=str(session.path) if session.path else None,
         )
@@ -248,6 +295,9 @@ def export_cmd(
     config: ConfigOpt = None,
     set_: SetOpt = None,
     repos: ReposOpt = None,
+    tier: TierOpt = None,
+    repo_jobs: RepoJobsOpt = None,
+    batch_jobs: BatchJobsOpt = None,
     output_dir: Annotated[
         Path | None,
         typer.Option("--output-dir", help="Keep the staged snapshot in this directory."),
@@ -266,11 +316,13 @@ def export_cmd(
     if no_upload and output_dir is None:
         typer.echo("error: --no-upload requires --output-dir", err=True)
         raise typer.Exit(2)
-    with _session("export", config, set_, verbose, quiet, json_out) as (cfg, session):
+    overrides = _job_overrides(set_, repo_jobs, batch_jobs)
+    with _session("export", config, overrides, verbose, quiet, json_out) as (cfg, session):
         summary = snapshot_run(
             cfg,
             RunRequest(
                 repos=_split(repos),
+                tier=tier,
                 skip_sync=True,
                 skip_archive=True,
                 dry_run=dry_run,
@@ -282,6 +334,136 @@ def export_cmd(
             log_path=str(session.path) if session.path else None,
         )
     _finish_run(summary, json_out)
+
+
+def _distribution(
+    action: distribute.Action,
+    config: Path | None,
+    set_: list[str] | None,
+    json_out: bool,
+    *,
+    repos: list[str] | None = None,
+    tier: int | None = None,
+    new: bool = False,
+) -> None:
+    from . import distribute
+    from ._foundation import EXIT_FATAL, EXIT_PARTIAL, Redactor, RunFatal
+
+    try:
+        with _session(f"distribute-{action}", config, set_, 0, True, json_out) as (cfg, _):
+            ledger = distribute.coordinate(cfg, action, repos=repos, tier=tier, new=new)
+            if ledger is None:
+                typer.echo(
+                    "null"
+                    if json_out
+                    else "No distribution plan. Run distribute plan with the same config."
+                )
+                return
+            failed = render_distribution(ledger, json_out)
+            if action == "run" and failed:
+                raise typer.Exit(EXIT_PARTIAL)
+    except RunFatal as exc:
+        width = max(40, shutil.get_terminal_size().columns)
+        for line in Redactor()(f"error: {exc}").splitlines():
+            typer.echo(fill(line, width=width, subsequent_indent="  "), err=True)
+        raise typer.Exit(EXIT_FATAL) from exc
+    except (OSError, ValueError) as exc:
+        typer.echo("error: could not read or write the distribution ledger", err=True)
+        raise typer.Exit(EXIT_FATAL) from exc
+
+
+def render_distribution(ledger: distribute.Ledger, json_out: bool) -> bool:
+    done = sum(shard.state == "done" for shard in ledger.shards)
+    failed = sum(shard.state == "failed" for shard in ledger.shards)
+    if ledger.merged:
+        label = "merged"
+    elif done == len(ledger.shards):
+        label = "ready to merge"
+    elif failed:
+        label = "incomplete"
+    elif ledger.prepared:
+        label = "in progress"
+    else:
+        label = "planned"
+    lines = [
+        f"Distribution {ledger.id[:12]} ({label})",
+        f"  {done}/{len(ledger.shards)} repos complete, {failed} failed"
+        f" ({ledger.slots} parallel jobs)",
+        "",
+        f"  {'Wave':<5} {'State':<8} {'Worker':<16} Repository",
+    ]
+    for shard in ledger.shards:
+        line = f"  {shard.wave:<5} {shard.state:<8} {shard.worker:<16} {shard.repo}"
+        lines.append(f"{line} ({shard.error})" if shard.error else line)
+    if ledger.merged:
+        lines.extend(["", f"  Snapshot {ledger.snapshot}"])
+    elif failed:
+        lines.extend(["", "  Repeat distribute run with the same config and overrides."])
+    elif done == len(ledger.shards):
+        lines.extend(["", "  Run distribute merge with the same config and overrides."])
+    elif not ledger.prepared:
+        lines.extend(["", "  Run distribute run with the same config and overrides."])
+    _emit(ledger, json_out, "\n".join(lines))
+    return bool(failed)
+
+
+@distribute_app.command("plan")
+def distribute_plan(
+    config: ConfigOpt = None,
+    set_: SetOpt = None,
+    repos: ReposOpt = None,
+    tier: TierOpt = None,
+    new: Annotated[
+        bool, typer.Option("--new", help="Create a new plan after the last merge.")
+    ] = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Record repository assignments for configured workers."""
+    _distribution("plan", config, set_, json_out, repos=_split(repos), tier=tier, new=new)
+
+
+@distribute_app.command("run")
+def distribute_run(
+    config: ConfigOpt = None, set_: SetOpt = None, json_out: JsonOpt = False
+) -> None:
+    """Upload assigned shards. Repeat to resume after a failure."""
+    _distribution("run", config, set_, json_out)
+
+
+@distribute_app.command("status")
+def distribute_status(
+    config: ConfigOpt = None, set_: SetOpt = None, json_out: JsonOpt = False
+) -> None:
+    """Show assigned workers and shard progress."""
+    _distribution("status", config, set_, json_out)
+
+
+@distribute_app.command("merge")
+def distribute_merge(
+    config: ConfigOpt = None, set_: SetOpt = None, json_out: JsonOpt = False
+) -> None:
+    """Verify worker ledgers and publish one snapshot and LATEST pointer."""
+    _distribution("merge", config, set_, json_out)
+
+
+@distribute_app.command("worker", hidden=True)
+def distribute_worker() -> None:
+    from ._foundation import Redactor, RunFatal, start_logging
+    from .distribute import WorkerTask, worker
+
+    try:
+        task = WorkerTask.model_validate_json(sys.stdin.buffer.read())
+        session = start_logging(task.config.logging, "distribute-worker", console_stream="stderr")
+        try:
+            typer.echo(worker(task))
+        finally:
+            session.close()
+    except RunFatal as exc:
+        typer.echo(f"error: {Redactor()(str(exc))}", err=True)
+        raise typer.Exit(3) from exc
+    except (OSError, ValueError) as exc:
+        typer.echo("error: invalid worker request or state", err=True)
+        raise typer.Exit(3) from exc
 
 
 @app.command("archive")

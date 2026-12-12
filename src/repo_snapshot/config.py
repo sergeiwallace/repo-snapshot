@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from importlib import resources
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -149,11 +149,33 @@ class SourceConfig(_Model):
     allowed_remote_owners: list[str] = Field(default_factory=list)
     denied_remote_patterns: list[str] = Field(default_factory=list)
     follow_symlinks: bool = False
+    priority: list[str | list[str]] = Field(default_factory=list)
+    include: list[str] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+    unlisted: Literal["after", "skip"] = "after"
 
-    @field_validator("exclude_repos")
+    @field_validator("exclude_repos", "exclude")
     @classmethod
     def _globs(cls, v: list[str]) -> list[str]:
         return _check_globs(v)
+
+    @field_validator("priority")
+    @classmethod
+    def _priority(cls, value: list[str | list[str]]) -> list[str | list[str]]:
+        tiers = [entry if isinstance(entry, list) else [entry] for entry in value]
+        names = [name for tier in tiers for name in tier]
+        if any(not tier for tier in tiers) or any(not name.strip() for name in names):
+            raise ValueError("priority tiers and names must be non-empty")
+        if len(set(names)) != len(names):
+            raise ValueError("priority repo names must be unique")
+        return value
+
+    def priority_order(self) -> dict[str, tuple[int, int]]:
+        return {
+            name: (tier, position)
+            for tier, entry in enumerate(self.priority, 1)
+            for position, name in enumerate(entry if isinstance(entry, list) else [entry])
+        }
 
 
 class SyncConfig(_Model):
@@ -254,7 +276,7 @@ class RemoteConfig(_Model):
     latest_pointer_filename: str = "LATEST_SNAPSHOT.md"
     transfers: int = Field(default=4, ge=1)
     checkers: int = Field(default=8, ge=1)
-    tpslimit: float = Field(default=8, ge=0)
+    tpslimit: float = Field(default=8, ge=0, allow_inf_nan=False)
     retries: int = Field(default=3, ge=0)
     low_level_retries: int = Field(default=10, ge=0)
     upload_timeout_seconds: float = Field(default=1800, gt=0)
@@ -314,9 +336,38 @@ class RetentionConfig(_Model):
 
 class ExecutionConfig(_Model):
     max_workers: int = Field(default=4, ge=1, le=64)
+    repo_parallelism: int = Field(default=4, ge=1, le=64)
     nice: int = Field(default=19, ge=0, le=19)
     lock_wait_seconds: float = Field(default=0, ge=0)
     state_dir: str = DEFAULT_STATE_DIR
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_parallelism(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "repo_parallelism" not in value and "max_workers" in value:
+            return {**value, "repo_parallelism": value["max_workers"]}
+        return value
+
+
+WorkerId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
+
+
+class WorkerConfig(_Model):
+    ssh: str = Field(default="local", pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
+    max_jobs: int = Field(default=1, ge=1, le=64)
+    repos: list[str] = Field(default_factory=list)
+
+
+class DistributeConfig(_Model):
+    workers: dict[WorkerId, WorkerConfig] = Field(default_factory=dict)
+    worker_timeout_seconds: float = Field(default=14400, gt=0)
+
+    @field_validator("workers")
+    @classmethod
+    def _distinct_hosts(cls, workers: dict[str, WorkerConfig]) -> dict[str, WorkerConfig]:
+        if len({worker.ssh for worker in workers.values()}) != len(workers):
+            raise ValueError("each worker must have a distinct SSH destination")
+        return workers
 
 
 class LogConsoleConfig(_Model):
@@ -417,6 +468,7 @@ class SnapshotConfig(_Model):
     remote: RemoteConfig = Field(default_factory=RemoteConfig)
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    distribute: DistributeConfig = Field(default_factory=DistributeConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
 
